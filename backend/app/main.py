@@ -36,6 +36,11 @@ from sqlalchemy.orm import (
 
 from app.database import engine, SessionLocal, get_db
 from app.api.v1.endpoints.auth import router as auth_router
+
+from app.api.v1.endpoints.websockets import (
+    router as websocket_router,
+)
+
 from app.api.deps import (
     get_current_user,
     require_role,
@@ -108,6 +113,8 @@ app.add_middleware(
 # Authentication router
 app.include_router(auth_router)
 
+# WebSocket router
+app.include_router(websocket_router)
 
 # Secure authentication validation error handling
 @app.exception_handler(RequestValidationError)
