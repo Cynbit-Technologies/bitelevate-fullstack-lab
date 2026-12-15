@@ -520,3 +520,239 @@ def test_broadcast_sends_concurrently():
         second_socket.send_json.assert_awaited_once()
 
     asyncio.run(scenario())
+
+
+# ==========================================
+# COOKIE AUTHENTICATION REGRESSION TESTS
+# ==========================================
+
+
+def test_websocket_cookie_authentication(
+    authenticated_client,
+    project_ids,
+    monkeypatch,
+):
+    monkeypatch.setenv(
+        "FRONTEND_ORIGINS",
+        "http://localhost:3000",
+    )
+
+    token = authenticated_client.headers.pop(
+        "Authorization"
+    ).split(" ", 1)[1]
+
+    authenticated_client.cookies.clear()
+
+    authenticated_client.cookies.set(
+        "access_token",
+        token,
+    )
+
+    project_id = project_ids[0]
+
+    with authenticated_client.websocket_connect(
+        f"/ws/projects/{project_id}",
+        headers={
+            "Origin": "http://localhost:3000"
+        },
+    ) as websocket:
+
+        assert websocket.accepted_subprotocol is None
+
+        assert_connected(websocket, project_id)
+
+        websocket.send_text("ping")
+
+        assert websocket.receive_json() == {
+            "type": "pong"
+        }
+
+
+def test_websocket_cookie_rejects_untrusted_origin(
+    authenticated_client,
+    project_ids,
+    monkeypatch,
+):
+    monkeypatch.setenv(
+        "FRONTEND_ORIGINS",
+        "http://localhost:3000",
+    )
+
+    token = authenticated_client.headers.pop(
+        "Authorization"
+    ).split(" ", 1)[1]
+
+    authenticated_client.cookies.clear()
+
+    authenticated_client.cookies.set(
+        "access_token",
+        token,
+    )
+
+    with pytest.raises(WebSocketDisconnect) as exc:
+
+        with authenticated_client.websocket_connect(
+            f"/ws/projects/{project_ids[0]}",
+            headers={
+                "Origin": "https://untrusted.example.com"
+            },
+        ):
+            pytest.fail(
+                "Cookie authentication accepted an untrusted origin"
+            )
+
+    assert exc.value.code == 1008
+
+
+def test_websocket_cookie_requires_origin(
+    authenticated_client,
+    project_ids,
+):
+    token = authenticated_client.headers.pop(
+        "Authorization"
+    ).split(" ", 1)[1]
+
+    authenticated_client.headers.pop(
+        "Origin",
+        None,
+    )
+
+    authenticated_client.cookies.clear()
+
+    authenticated_client.cookies.set(
+        "access_token",
+        token,
+    )
+
+    with pytest.raises(WebSocketDisconnect) as exc:
+
+        with authenticated_client.websocket_connect(
+            f"/ws/projects/{project_ids[0]}"
+        ):
+            pytest.fail(
+                "Cookie authentication accepted without an origin"
+            )
+
+    assert exc.value.code == 1008
+
+
+def test_websocket_rejects_invalid_access_cookie(
+    authenticated_client,
+    project_ids,
+    monkeypatch,
+):
+    monkeypatch.setenv(
+        "FRONTEND_ORIGINS",
+        "http://localhost:3000",
+    )
+
+    authenticated_client.headers.pop(
+        "Authorization",
+        None,
+    )
+
+    authenticated_client.cookies.clear()
+
+    authenticated_client.cookies.set(
+        "access_token",
+        "invalid-token",
+    )
+
+    with pytest.raises(WebSocketDisconnect) as exc:
+
+        with authenticated_client.websocket_connect(
+            f"/ws/projects/{project_ids[0]}",
+            headers={
+                "Origin": "http://localhost:3000"
+            },
+        ):
+            pytest.fail(
+                "Invalid access token cookie accepted"
+            )
+
+    assert exc.value.code == 1008
+
+
+def test_websocket_rejects_expired_access_cookie(
+    authenticated_client,
+    project_ids,
+    monkeypatch,
+):
+    monkeypatch.setenv(
+        "FRONTEND_ORIGINS",
+        "http://localhost:3000",
+    )
+
+    original_token = authenticated_client.headers.pop(
+        "Authorization"
+    ).split(" ", 1)[1]
+
+    payload = decode_access_token(original_token)
+
+    assert payload is not None
+
+    expired_token = create_access_token(
+        user_id=payload["sub"],
+        expires_delta=timedelta(seconds=-10),
+    )
+
+    authenticated_client.cookies.clear()
+
+    authenticated_client.cookies.set(
+        "access_token",
+        expired_token,
+    )
+
+    with pytest.raises(WebSocketDisconnect) as exc:
+
+        with authenticated_client.websocket_connect(
+            f"/ws/projects/{project_ids[0]}",
+            headers={
+                "Origin": "http://localhost:3000"
+            },
+        ):
+            pytest.fail(
+                "Expired access token cookie accepted"
+            )
+
+    assert exc.value.code == 1008
+
+
+def test_websocket_authorization_header_takes_precedence(
+    authenticated_client,
+    project_ids,
+    monkeypatch,
+):
+    monkeypatch.setenv(
+        "FRONTEND_ORIGINS",
+        "http://localhost:3000",
+    )
+
+    # Keep the existing valid Authorization header.
+    assert authenticated_client.headers.get(
+        "Authorization"
+    )
+
+    authenticated_client.cookies.clear()
+
+    authenticated_client.cookies.set(
+        "access_token",
+        "invalid-token",
+    )
+
+    project_id = project_ids[0]
+
+    with authenticated_client.websocket_connect(
+        f"/ws/projects/{project_id}",
+        headers={
+            "Origin": "http://localhost:3000"
+        },
+    ) as websocket:
+
+        assert_connected(websocket, project_id)
+
+        websocket.send_text("ping")
+
+        assert websocket.receive_json() == {
+            "type": "pong"
+        }

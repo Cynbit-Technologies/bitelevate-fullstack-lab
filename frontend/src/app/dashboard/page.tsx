@@ -1,19 +1,40 @@
-'use client';
-import { apiFetch } from '@/lib/api';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Kanban, Plus, Trash2, Activity } from 'lucide-react';
 
+'use client';
+
+import { apiFetch } from '@/lib/api';
+
+import React, {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from 'react';
+
+import {
+  Kanban,
+  Plus,
+  Trash2,
+  Activity,
+} from 'lucide-react';
+
+import ProjectWebSocketConnections from '@/components/ProjectWebSocketConnections';
 import CreateProjectModal from '@/components/CreateProjectModal';
 import KanbanBoard from '@/components/KanbanBoard';
 import TaskList from '@/components/TaskList';
+import ActivityFeedDrawer from '@/components/ActivityFeedDrawer';
 
 import type { Task } from '@/types/task';
 
-import ActivityFeedDrawer from '@/components/ActivityFeedDrawer';
-
 const API_URL = 'http://localhost:8000';
+
 const UNDO_DURATION_MS = 10_000;
+
+// API health monitoring configuration.
+const HEALTH_CHECK_INTERVAL_MS = 5_000;
+const HEALTH_CHECK_TIMEOUT_MS = 3_000;
+
 type TaskPriority = 'LOW' | 'MEDIUM' | 'HIGH';
+
 type ProjectRole =
   | 'ADMIN'
   | 'PROJECT_MANAGER'
@@ -30,7 +51,6 @@ interface Project {
   role: ProjectRole | null;
 }
 
-
 interface DeleteToast {
   taskId: string;
   projectId: string;
@@ -41,36 +61,82 @@ interface DeleteToast {
 
 export default function FullstackDashboard() {
   const [tasks, setTasks] = useState<Task[]>([]);
+
   const [newTaskTitle, setNewTaskTitle] = useState('');
-  const [selectedProjectId, setSelectedProjectId] = useState('');
-  const [newTaskPriority, setNewTaskPriority] =useState<TaskPriority>('MEDIUM');
-  const [apiStatus, setApiStatus] = useState<boolean | null>(null);
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [isModalOpen, setIsModalOpen] = useState(false);
-  const [isAddingTask, setIsAddingTask] = useState(false);
-  const [taskError, setTaskError] = useState<string | null>(null);
-  const [deleteError, setDeleteError] = useState<string | null>(null);
-  const [deleteToasts, setDeleteToasts] = useState<DeleteToast[]>([]);
-  const [activityProjectId, setActivityProjectId] =useState<string | null>(null);
 
-  const [activityRefreshKey, setActivityRefreshKey] =useState(0);
+  const [selectedProjectId, setSelectedProjectId] =
+    useState('');
 
-  const [deletingProjectIds, setDeletingProjectIds] = useState<Set<string>>(new Set());
-  const [projectError, setProjectError] = useState<string | null>(null);
-  const deletedProjectIds = useRef(new Set<string>());
-  const pendingProjectIds = useRef(new Set<string>());
-  const toastProjects = useRef(new Map<string, string>());
+  const [newTaskPriority, setNewTaskPriority] =
+    useState<TaskPriority>('MEDIUM');
 
-  const deletedTaskIds = useRef(new Set<string>());
-  const pendingTaskIds = useRef(new Set<string>());
-  const toastTimers = useRef(new Map<string, number>());
-  
+  const [apiStatus, setApiStatus] =
+    useState<boolean | null>(null);
+
+  const [projects, setProjects] =
+    useState<Project[]>([]);
+
+  const [projectsLoaded, setProjectsLoaded] =
+    useState(false);
+
+  const [projectsLoadError, setProjectsLoadError] =
+    useState(false);
+
+  const [isModalOpen, setIsModalOpen] =
+    useState(false);
+
+  const [isAddingTask, setIsAddingTask] =
+    useState(false);
+
+  const [taskError, setTaskError] =
+    useState<string | null>(null);
+
+  const [deleteError, setDeleteError] =
+    useState<string | null>(null);
+
+  const [deleteToasts, setDeleteToasts] =
+    useState<DeleteToast[]>([]);
+
+  const [activityProjectId, setActivityProjectId] =
+    useState<string | null>(null);
+
+  const [activityRefreshKey, setActivityRefreshKey] =
+    useState(0);
+
+  const [deletingProjectIds, setDeletingProjectIds] =
+    useState<Set<string>>(new Set());
+
+  const [projectError, setProjectError] =
+    useState<string | null>(null);
+
+  const deletedProjectIds =
+    useRef(new Set<string>());
+
+  const pendingProjectIds =
+    useRef(new Set<string>());
+
+  const toastProjects =
+    useRef(new Map<string, string>());
+
+  const deletedTaskIds =
+    useRef(new Set<string>());
+
+  const pendingTaskIds =
+    useRef(new Set<string>());
+
+  const toastTimers =
+    useRef(new Map<string, number>());
+
+  const projectRequestVersion = useRef(0);
+
   const activityProject = projects.find(
-  (project) => project.id === activityProjectId
+    (project) => project.id === activityProjectId
   );
 
   const refreshActivity = useCallback(() => {
-    setActivityRefreshKey((previous) => previous + 1);
+    setActivityRefreshKey(
+      (previous) => previous + 1
+    );
   }, []);
 
   const closeActivity = useCallback(() => {
@@ -78,51 +144,203 @@ export default function FullstackDashboard() {
   }, []);
 
   const writableProjects = projects.filter(
-  (project) =>
-    (
-      project.role === 'ADMIN' ||
-      project.role === 'PROJECT_MANAGER' ||
-      project.role === 'MEMBER'
-    ) &&
-    !deletingProjectIds.has(project.id)
-    );
+    (project) =>
+      (
+        project.role === 'ADMIN' ||
+        project.role === 'PROJECT_MANAGER' ||
+        project.role === 'MEMBER'
+      ) &&
+      !deletingProjectIds.has(project.id)
+  );
 
   const hasSelectedProject = writableProjects.some(
     (project) => project.id === selectedProjectId
   );
 
+  // Fetch projects without clearing existing data
+  // during temporary backend failures.
   const fetchProjects = useCallback(async () => {
+    const requestVersion =
+      ++projectRequestVersion.current;
+
     try {
-      const response = await apiFetch(`${API_URL}/api/v1/projects`);
+      const response = await apiFetch(
+        `${API_URL}/api/v1/projects`
+      );
 
       if (!response.ok) {
         throw new Error('Failed to fetch projects');
       }
 
       const data: Project[] = await response.json();
-      setProjects(data.filter((project) => !deletedProjectIds.current.has(project.id)));
+
+      // Ignore older responses when a newer request
+      // has already been started.
+      if (
+        requestVersion !== projectRequestVersion.current
+      ) {
+        return;
+      }
+
+      const visibleProjects = data.filter(
+        (project) =>
+          !deletedProjectIds.current.has(project.id)
+      );
+
+      const visibleProjectIds = new Set(
+        visibleProjects.map((project) => project.id)
+      );
+
+      setProjects(visibleProjects);
+
+      // Remove tasks belonging to projects that
+      // are no longer accessible.
+      setTasks((previous) =>
+        previous.filter((task) =>
+          visibleProjectIds.has(task.project_id)
+        )
+      );
+
+      setProjectsLoaded(true);
+      setProjectsLoadError(false);
+
     } catch (error) {
-      console.error('Error fetching projects:', error);
+      if (
+        requestVersion !== projectRequestVersion.current
+      ) {
+        return;
+      }
+
+      // Preserve the last successfully loaded data.
+      setProjectsLoadError(true);
+
+      console.warn(
+        'Unable to fetch projects:',
+        error
+      );
     }
   }, []);
 
+  // Continuously monitor backend availability.
+  // Automatically reload projects after recovery.
   useEffect(() => {
-    fetchProjects();
+    let disposed = false;
+
+    let previousStatus: boolean | null = null;
+
+    let needsProjectReload = true;
+
+    let healthTimer: number | undefined;
+
+    let activeController: AbortController | null =
+      null;
+
+    async function checkAPI() {
+      if (disposed) return;
+
+      const controller = new AbortController();
+
+      activeController = controller;
+
+      const timeout = window.setTimeout(() => {
+        controller.abort();
+      }, HEALTH_CHECK_TIMEOUT_MS);
+
+      let isHealthy = false;
+
+      try {
+        const response = await fetch(
+          `${API_URL}/health`,
+          {
+            cache: 'no-store',
+            signal: controller.signal,
+          }
+        );
+
+        isHealthy = response.ok;
+
+      } catch {
+        isHealthy = false;
+
+      } finally {
+        window.clearTimeout(timeout);
+
+        if (activeController === controller) {
+          activeController = null;
+        }
+      }
+
+      if (disposed) return;
+
+      setApiStatus(isHealthy);
+
+      const hasRecovered =
+        isHealthy && previousStatus !== true;
+
+      previousStatus = isHealthy;
+
+      if (!isHealthy) {
+        needsProjectReload = true;
+      }
+
+      // Fetch projects on initial connection
+      // and whenever the backend recovers.
+      if (
+        isHealthy &&
+        (hasRecovered || needsProjectReload)
+      ) {
+        needsProjectReload = false;
+
+        void fetchProjects();
+      }
+
+      // Recursive setTimeout prevents overlapping
+      // health check requests.
+      healthTimer = window.setTimeout(() => {
+        void checkAPI();
+      }, HEALTH_CHECK_INTERVAL_MS);
+    }
+
+    void checkAPI();
+
+    return () => {
+      disposed = true;
+
+      window.clearTimeout(healthTimer);
+
+      activeController?.abort();
+
+      // Invalidate pending project responses.
+      projectRequestVersion.current += 1;
+    };
+
   }, [fetchProjects]);
 
+  // Retry project loading if the health endpoint
+  // succeeds but the authenticated project API fails.
   useEffect(() => {
-    async function checkAPI() {
-      try {
-        const response = await fetch(`${API_URL}/health`);
-        setApiStatus(response.ok);
-      } catch {
-        setApiStatus(false);
-      }
+    if (
+      apiStatus !== true ||
+      !projectsLoadError
+    ) {
+      return;
     }
 
-    checkAPI();
-  }, []);
+    const retryTimer = window.setInterval(() => {
+      void fetchProjects();
+    }, HEALTH_CHECK_INTERVAL_MS);
 
+    return () => {
+      window.clearInterval(retryTimer);
+    };
+
+  }, [
+    apiStatus,
+    projectsLoadError,
+    fetchProjects,
+  ]);
+
+  // Clean up undo timers when the dashboard unmounts.
   useEffect(() => {
     const timers = toastTimers.current;
 
@@ -135,75 +353,171 @@ export default function FullstackDashboard() {
     };
   }, []);
 
-  const handleTasksLoaded = useCallback((newTasks: Task[]) => {
-    // A page requested before deletion may still contain the deleted task.
-    const visibleTasks = newTasks.filter(
-      (task) => !deletedTaskIds.current.has(task.id) &&
-        !deletedProjectIds.current.has(task.project_id)
-    );
-
-    setTasks((previousTasks) => {
-      const existingIds = new Set(previousTasks.map((task) => task.id));
-      const uniqueTasks = visibleTasks.filter(
-        (task) => !existingIds.has(task.id)
+  const handleTasksLoaded = useCallback(
+    (newTasks: Task[]) => {
+      // A page requested before deletion may
+      // still contain the deleted task.
+      const visibleTasks = newTasks.filter(
+        (task) =>
+          !deletedTaskIds.current.has(task.id) &&
+          !deletedProjectIds.current.has(
+            task.project_id
+          )
       );
 
-      return [...previousTasks, ...uniqueTasks];
-    });
-  }, []);
+      setTasks((previousTasks) => {
+        const existingIds = new Set(
+          previousTasks.map((task) => task.id)
+        );
+
+        const uniqueTasks = visibleTasks.filter(
+          (task) => !existingIds.has(task.id)
+        );
+
+        return [
+          ...previousTasks,
+          ...uniqueTasks,
+        ];
+      });
+    },
+    []
+  );
 
   function dismissDeleteToast(taskId: string) {
     toastProjects.current.delete(taskId);
-    const timer = toastTimers.current.get(taskId);
+
+    const timer =
+      toastTimers.current.get(taskId);
 
     if (timer !== undefined) {
       window.clearTimeout(timer);
+
       toastTimers.current.delete(taskId);
     }
 
     setDeleteToasts((previous) =>
-      previous.filter((toast) => toast.taskId !== taskId)
+      previous.filter(
+        (toast) => toast.taskId !== taskId
+      )
     );
   }
 
   async function deleteProject(project: Project) {
     if (project.role !== 'ADMIN') {
-      setProjectError('Only administrators can delete projects from the dashboard.');
+      setProjectError(
+        'Only administrators can delete projects from the dashboard.'
+      );
+
       return;
     }
-    if (pendingProjectIds.current.has(project.id) || deletedProjectIds.current.has(project.id)) return;
-    if (!window.confirm(`Delete "${project.name}"?\n\nAll associated tasks and subtasks will be permanently deleted. This cannot be undone.`)) return;
+
+    if (
+      pendingProjectIds.current.has(project.id) ||
+      deletedProjectIds.current.has(project.id)
+    ) {
+      return;
+    }
+
+    if (
+      !window.confirm(
+        `Delete "${project.name}"?\n\nAll associated tasks and subtasks will be permanently deleted. This cannot be undone.`
+      )
+    ) {
+      return;
+    }
 
     pendingProjectIds.current.add(project.id);
-    setDeletingProjectIds((previous) => new Set([...previous, project.id]));
+
+    setDeletingProjectIds(
+      (previous) =>
+        new Set([...previous, project.id])
+    );
+
     setProjectError(null);
+
     try {
       const response = await apiFetch(
-        `${API_URL}/api/v1/projects/${encodeURIComponent(project.id)}`,
-        { method: 'DELETE' }
+        `${API_URL}/api/v1/projects/${encodeURIComponent(
+          project.id
+        )}`,
+        {
+          method: 'DELETE',
+        }
       );
+
       if (response.status === 403) {
-        setProjectError('You do not have permission to delete this project.');
+        setProjectError(
+          'You do not have permission to delete this project.'
+        );
+
         await fetchProjects();
+
         return;
       }
-      if (!response.ok) throw new Error(`Project deletion failed: ${response.status}`);
-      deletedProjectIds.current.add(project.id);
-      setActivityProjectId((current) => current === project.id ? null : current);
-      setProjects((previous) => previous.filter((item) => item.id !== project.id));
-      setTasks((previous) => previous.filter((task) => task.project_id !== project.id));
-      for (const [taskId, projectId] of toastProjects.current) {
-        if (projectId === project.id) dismissDeleteToast(taskId);
+
+      if (!response.ok) {
+        throw new Error(
+          `Project deletion failed: ${response.status}`
+        );
       }
-      setDeleteToasts((previous) => previous.filter((toast) => toast.projectId !== project.id));
+
+      deletedProjectIds.current.add(project.id);
+
+      setActivityProjectId((current) =>
+        current === project.id
+          ? null
+          : current
+      );
+
+      setProjects((previous) =>
+        previous.filter(
+          (item) => item.id !== project.id
+        )
+      );
+
+      setTasks((previous) =>
+        previous.filter(
+          (task) =>
+            task.project_id !== project.id
+        )
+      );
+
+      for (
+        const [taskId, projectId]
+        of toastProjects.current
+      ) {
+        if (projectId === project.id) {
+          dismissDeleteToast(taskId);
+        }
+      }
+
+      setDeleteToasts((previous) =>
+        previous.filter(
+          (toast) =>
+            toast.projectId !== project.id
+        )
+      );
+
     } catch (error) {
-      console.error('Error deleting project:', error);
-      setProjectError('Could not delete the project. Please try again.');
+      console.error(
+        'Error deleting project:',
+        error
+      );
+
+      setProjectError(
+        'Could not delete the project. Please try again.'
+      );
+
     } finally {
-      pendingProjectIds.current.delete(project.id);
+      pendingProjectIds.current.delete(
+        project.id
+      );
+
       setDeletingProjectIds((previous) => {
         const next = new Set(previous);
+
         next.delete(project.id);
+
         return next;
       });
     }
@@ -211,7 +525,9 @@ export default function FullstackDashboard() {
 
   async function deleteTask(task: Task) {
     if (
-      deletedProjectIds.current.has(task.project_id) ||
+      deletedProjectIds.current.has(
+        task.project_id
+      ) ||
       pendingTaskIds.current.has(task.id) ||
       deletedTaskIds.current.has(task.id)
     ) {
@@ -219,28 +535,47 @@ export default function FullstackDashboard() {
     }
 
     pendingTaskIds.current.add(task.id);
+
     setDeleteError(null);
 
     try {
       const response = await apiFetch(
-        `${API_URL}/api/v1/tasks/${encodeURIComponent(task.id)}`,
-        { method: 'DELETE' }
+        `${API_URL}/api/v1/tasks/${encodeURIComponent(
+          task.id
+        )}`,
+        {
+          method: 'DELETE',
+        }
       );
 
       if (!response.ok) {
-        throw new Error(`Delete failed with status ${response.status}`);
+        throw new Error(
+          `Delete failed with status ${response.status}`
+        );
       }
 
       deletedTaskIds.current.add(task.id);
-      setTasks((previous) => previous.filter((item) => item.id !== task.id));
 
-      if (deletedProjectIds.current.has(task.project_id)) return;
+      setTasks((previous) =>
+        previous.filter(
+          (item) => item.id !== task.id
+        )
+      );
+
+      if (
+        deletedProjectIds.current.has(
+          task.project_id
+        )
+      ) {
+        return;
+      }
 
       const toast: DeleteToast = {
         taskId: task.id,
         projectId: task.project_id,
         title: task.title,
-        expiresAt: Date.now() + UNDO_DURATION_MS,
+        expiresAt:
+          Date.now() + UNDO_DURATION_MS,
         isRestoring: false,
       };
 
@@ -249,21 +584,49 @@ export default function FullstackDashboard() {
         UNDO_DURATION_MS
       );
 
-      toastTimers.current.set(task.id, timer);
-      toastProjects.current.set(task.id, task.project_id);
-      setDeleteToasts((previous) => [...previous, toast]);
+      toastTimers.current.set(
+        task.id,
+        timer
+      );
+
+      toastProjects.current.set(
+        task.id,
+        task.project_id
+      );
+
+      setDeleteToasts((previous) => [
+        ...previous,
+        toast,
+      ]);
+
     } catch (error) {
-      console.error('Error deleting task:', error);
-      setDeleteError('Could not delete the task. Please try again.');
+      console.error(
+        'Error deleting task:',
+        error
+      );
+
+      setDeleteError(
+        'Could not delete the task. Please try again.'
+      );
+
     } finally {
       pendingTaskIds.current.delete(task.id);
     }
   }
 
   async function undoDelete(toast: DeleteToast) {
-    const { taskId, expiresAt } = toast;
-    if (deletedProjectIds.current.has(toast.projectId)) {
+    const {
+      taskId,
+      expiresAt,
+    } = toast;
+
+    if (
+      deletedProjectIds.current.has(
+        toast.projectId
+      )
+    ) {
       dismissDeleteToast(taskId);
+
       return;
     }
 
@@ -276,113 +639,183 @@ export default function FullstackDashboard() {
 
     if (Date.now() >= expiresAt) {
       dismissDeleteToast(taskId);
+
       return;
     }
 
     pendingTaskIds.current.add(taskId);
+
     setDeleteError(null);
+
     setDeleteToasts((previous) =>
       previous.map((item) =>
-        item.taskId === taskId ? { ...item, isRestoring: true } : item
+        item.taskId === taskId
+          ? {
+              ...item,
+              isRestoring: true,
+            }
+          : item
       )
     );
 
     try {
       const response = await apiFetch(
-        `${API_URL}/api/v1/tasks/${encodeURIComponent(taskId)}/restore`,
-        { method: 'POST' }
+        `${API_URL}/api/v1/tasks/${encodeURIComponent(
+          taskId
+        )}/restore`,
+        {
+          method: 'POST',
+        }
       );
 
       if (!response.ok) {
-        throw new Error(`Restore failed with status ${response.status}`);
+        throw new Error(
+          `Restore failed with status ${response.status}`
+        );
       }
 
-      const restoredTask: Task = await response.json();
-      if (deletedProjectIds.current.has(restoredTask.project_id)) {
+      const restoredTask: Task =
+        await response.json();
+
+      if (
+        deletedProjectIds.current.has(
+          restoredTask.project_id
+        )
+      ) {
         dismissDeleteToast(taskId);
+
         return;
       }
 
       deletedTaskIds.current.delete(taskId);
+
       setTasks((previous) => [
-        ...previous.filter((task) => task.id !== taskId),
+        ...previous.filter(
+          (task) => task.id !== taskId
+        ),
         restoredTask,
       ]);
 
       dismissDeleteToast(taskId);
+
     } catch (error) {
-      console.error('Error restoring task:', error);
-      setDeleteError('Could not restore the task.');
+      console.error(
+        'Error restoring task:',
+        error
+      );
+
+      setDeleteError(
+        'Could not restore the task.'
+      );
+
       setDeleteToasts((previous) =>
         previous.map((item) =>
-          item.taskId === taskId ? { ...item, isRestoring: false } : item
+          item.taskId === taskId
+            ? {
+                ...item,
+                isRestoring: false,
+              }
+            : item
         )
       );
+
     } finally {
       pendingTaskIds.current.delete(taskId);
     }
   }
 
-  async function addTask(event: React.FormEvent<HTMLFormElement>) {
-  event.preventDefault();
+  async function addTask(
+    event: React.FormEvent<HTMLFormElement>
+  ) {
+    event.preventDefault();
 
-  const title = newTaskTitle.trim();
+    const title = newTaskTitle.trim();
 
-  if (!title || isAddingTask) return;
-
-  setTaskError(null);
-
-  if (!hasSelectedProject) {
-    setTaskError('Please select a project you can edit.');
-    return;
-  }
-
-  setIsAddingTask(true);
-
-  try {
-    const response = await apiFetch(`${API_URL}/api/v1/tasks`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        title,
-        status: 'TODO',
-        project_id: selectedProjectId,
-        priority: newTaskPriority,
-      }),
-    });
-
-    if (response.status === 403) {
-      setTaskError('You do not have permission to create tasks in this project.');
-      await fetchProjects();
+    if (!title || isAddingTask) {
       return;
     }
 
-    if (!response.ok) {
-      throw new Error('Failed to create task');
+    setTaskError(null);
+
+    if (!hasSelectedProject) {
+      setTaskError(
+        'Please select a project you can edit.'
+      );
+
+      return;
     }
 
-    const newTask: Task = await response.json();
+    setIsAddingTask(true);
 
-    handleTasksLoaded([newTask]);
-    refreshActivity();
+    try {
+      const response = await apiFetch(
+        `${API_URL}/api/v1/tasks`,
+        {
+          method: 'POST',
 
-    setNewTaskTitle('');
-    setNewTaskPriority('MEDIUM');
+          headers: {
+            'Content-Type': 'application/json',
+          },
 
-  } catch (error) {
-    console.error('Error creating task:', error);
-    setTaskError('Could not create task. Please try again.');
-  } finally {
-    setIsAddingTask(false);
+          body: JSON.stringify({
+            title,
+            status: 'TODO',
+            project_id: selectedProjectId,
+            priority: newTaskPriority,
+          }),
+        }
+      );
+
+      if (response.status === 403) {
+        setTaskError(
+          'You do not have permission to create tasks in this project.'
+        );
+
+        await fetchProjects();
+
+        return;
+      }
+
+      if (!response.ok) {
+        throw new Error(
+          'Failed to create task'
+        );
+      }
+
+      const newTask: Task =
+        await response.json();
+
+      handleTasksLoaded([newTask]);
+
+      refreshActivity();
+
+      setNewTaskTitle('');
+
+      setNewTaskPriority('MEDIUM');
+
+    } catch (error) {
+      console.error(
+        'Error creating task:',
+        error
+      );
+
+      setTaskError(
+        'Could not create task. Please try again.'
+      );
+
+    } finally {
+      setIsAddingTask(false);
+    }
   }
-}
 
   return (
     <div className="min-h-screen bg-slate-950 flex flex-col">
+
+      {/* Dashboard header */}
       <header className="h-16 border-b border-slate-800 bg-slate-900 px-6 flex items-center justify-between">
+
         <div className="flex items-center gap-3">
+
           <div className="w-8 h-8 rounded-lg bg-purple-600 flex items-center justify-center font-bold text-white">
             <Kanban className="w-5 h-5" />
           </div>
@@ -390,25 +823,42 @@ export default function FullstackDashboard() {
           <h1 className="font-bold text-slate-100 text-lg">
             SprintPulse SaaS
           </h1>
+
         </div>
 
         <div className="flex items-center gap-3">
+
           <span className="text-xs bg-purple-950 text-purple-400 border border-purple-800 px-3 py-1 rounded-full font-medium">
             Acme Global Workspace
           </span>
+
         </div>
+
       </header>
 
       <main className="flex-1 p-6 max-w-7xl w-full mx-auto space-y-6">
+
+        {/* Board heading and WebSocket status */}
         <div className="flex items-center justify-between">
+
           <div>
-            <h2 className="text-2xl font-bold text-slate-100">
-              Project Tasks &amp; Kanban Board
-            </h2>
+
+            <div className="flex flex-wrap items-center gap-3">
+
+              <h2 className="text-2xl font-bold text-slate-100">
+                Project Tasks &amp; Kanban Board
+              </h2>
+
+              <ProjectWebSocketConnections
+                projects={projects}
+              />
+
+            </div>
 
             <p className="text-sm text-slate-400">
               Fullstack integration connecting Next.js frontend to FastAPI backend.
             </p>
+
           </div>
 
           <button
@@ -419,142 +869,280 @@ export default function FullstackDashboard() {
             <Plus className="w-4 h-4" />
             Create Project
           </button>
+
         </div>
 
+        {/* Backend availability notice */}
+        {apiStatus === false && (
+          <div
+            role="status"
+            className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-500/20 bg-amber-500/10 px-4 py-3 text-sm text-amber-300"
+          >
+
+            <span
+              aria-hidden="true"
+              className="h-2 w-2 rounded-full bg-amber-400 animate-pulse"
+            />
+
+            <span>
+              Backend unavailable. Attempting to reconnect automatically.
+              {projects.length > 0 &&
+                ' Previously loaded data is still visible.'}
+            </span>
+
+          </div>
+        )}
+
+        {/* Projects section */}
         <div className="rounded-xl border border-slate-800 bg-slate-900 p-5">
+
           <h3 className="mb-4 text-lg font-semibold text-white">
             Your Projects ({projects.length})
           </h3>
 
           {projectError && (
-            <div role="alert" className="mb-4 rounded-lg border border-red-900 bg-red-950/40 px-4 py-3 text-sm text-red-400">
+            <div
+              role="alert"
+              className="mb-4 rounded-lg border border-red-900 bg-red-950/40 px-4 py-3 text-sm text-red-400"
+            >
               {projectError}
             </div>
           )}
 
           {projects.length === 0 ? (
+
             <p className="text-sm text-slate-400">
-              No projects found. Create your first project!
+
+              {apiStatus === false
+                ? 'Backend unavailable. Waiting for reconnection...'
+                : apiStatus === null
+                  ? 'Connecting to the backend...'
+                  : projectsLoadError
+                    ? 'Unable to load projects. Retrying automatically...'
+                    : !projectsLoaded
+                      ? 'Loading projects...'
+                      : 'No projects found. Create your first project!'}
+
             </p>
+
           ) : (
+
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
+
               {projects.map((project) => (
+
                 <div
                   key={project.id}
                   className="rounded-lg border border-slate-800 bg-slate-950 p-4"
                 >
+
                   <div className="flex items-start justify-between gap-2">
-                    <h4 className="font-semibold text-white">{project.name}</h4>
+
+                    <h4 className="font-semibold text-white">
+                      {project.name}
+                    </h4>
+
                     {project.role && (
+
                       <span className="rounded-full border border-slate-700 bg-slate-800 px-2 py-1 text-[10px] font-semibold text-slate-300">
-                        {project.role.replace(/_/g, ' ')}
+
+                        {project.role.replace(
+                          /_/g,
+                          ' '
+                        )}
+
                       </span>
+
                     )}
+
                   </div>
+
                   <p className="mt-2 text-sm text-slate-400">
                     Client: {project.client_name}
                   </p>
+
                   <div className="mt-4 flex flex-wrap items-center gap-2">
+
                     <button
                       type="button"
-                      onClick={() => setActivityProjectId(project.id)}
-                      disabled={deletingProjectIds.has(project.id)}
+                      onClick={() =>
+                        setActivityProjectId(
+                          project.id
+                        )
+                      }
+                      disabled={
+                        deletingProjectIds.has(
+                          project.id
+                        )
+                      }
                       className="flex items-center gap-2 rounded-lg border border-purple-500/20 bg-purple-500/10 px-3 py-2 text-xs font-medium text-purple-300 hover:bg-purple-500/20 disabled:opacity-50"
                     >
                       <Activity className="h-4 w-4" />
                       Activity
                     </button>
-                  {project.role === 'ADMIN' && (
-                    <button
-                      type="button"
-                      onClick={() => deleteProject(project)}
-                      disabled={deletingProjectIds.has(project.id)}
-                      aria-label={`Delete project ${project.name}`}
-                      className="flex items-center gap-2 rounded-lg border border-red-900 bg-red-950/40 px-3 py-2 text-xs font-semibold text-red-400 hover:bg-red-950 disabled:cursor-not-allowed disabled:opacity-50"
-                    >
-                      <Trash2 className="h-4 w-4" />
-                      {deletingProjectIds.has(project.id) ? 'Deleting...' : 'Delete Project'}
-                    </button>
-                  )}
+
+                    {project.role === 'ADMIN' && (
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          deleteProject(project)
+                        }
+                        disabled={
+                          deletingProjectIds.has(
+                            project.id
+                          )
+                        }
+                        aria-label={`Delete project ${project.name}`}
+                        className="flex items-center gap-2 rounded-lg border border-red-900 bg-red-950/40 px-3 py-2 text-xs font-semibold text-red-400 hover:bg-red-950 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+
+                        <Trash2 className="h-4 w-4" />
+
+                        {deletingProjectIds.has(
+                          project.id
+                        )
+                          ? 'Deleting...'
+                          : 'Delete Project'}
+
+                      </button>
+
+                    )}
+
                   </div>
+
                 </div>
+
               ))}
+
             </div>
+
           )}
+
         </div>
 
+        {/* Task creation form */}
         <div className="space-y-2">
+
           <form
-  onSubmit={addTask}
-  className="flex flex-col gap-3 rounded-xl border border-slate-800 bg-slate-900 p-4 lg:flex-row"
->
-  {/* Task title */}
-  <input
-    type="text"
-    aria-label="Task title"
-    placeholder="Add new task title..."
-    value={newTaskTitle}
-    disabled={isAddingTask}
-    onChange={(event) => setNewTaskTitle(event.target.value)}
-    className="min-w-0 flex-1 rounded-lg border border-slate-800 bg-slate-950 px-4 py-2 text-sm text-slate-100 focus:border-purple-500 focus:outline-none disabled:opacity-50"
-  />
+            onSubmit={addTask}
+            className="flex flex-col gap-3 rounded-xl border border-slate-800 bg-slate-900 p-4 lg:flex-row"
+          >
 
-  {/* Project selection */}
-  <select
-    aria-label="Select project"
-    value={hasSelectedProject ? selectedProjectId : ''}
-    disabled={isAddingTask || writableProjects.length === 0}
-    onChange={(event) => setSelectedProjectId(event.target.value)}
-    className="rounded-lg border border-slate-800 bg-slate-950 px-4 py-2 text-sm text-slate-100 focus:border-purple-500 focus:outline-none disabled:opacity-50 lg:max-w-56"
-  >
-    <option value="" disabled>
-      Select Project
-    </option>
+            {/* Task title */}
+            <input
+              type="text"
+              aria-label="Task title"
+              placeholder="Add new task title..."
+              value={newTaskTitle}
+              disabled={isAddingTask}
+              onChange={(event) =>
+                setNewTaskTitle(
+                  event.target.value
+                )
+              }
+              className="min-w-0 flex-1 rounded-lg border border-slate-800 bg-slate-950 px-4 py-2 text-sm text-slate-100 focus:border-purple-500 focus:outline-none disabled:opacity-50"
+            />
 
-    {writableProjects.map((project) => (
-      <option key={project.id} value={project.id}>
-        {project.name}
-      </option>
-    ))}
-  </select>
+            {/* Project selection */}
+            <select
+              aria-label="Select project"
+              value={
+                hasSelectedProject
+                  ? selectedProjectId
+                  : ''
+              }
+              disabled={
+                isAddingTask ||
+                writableProjects.length === 0
+              }
+              onChange={(event) =>
+                setSelectedProjectId(
+                  event.target.value
+                )
+              }
+              className="rounded-lg border border-slate-800 bg-slate-950 px-4 py-2 text-sm text-slate-100 focus:border-purple-500 focus:outline-none disabled:opacity-50 lg:max-w-56"
+            >
 
-  {/* Priority selection */}
-  <select
-    aria-label="Select priority"
-    value={newTaskPriority}
-    disabled={isAddingTask}
-    onChange={(event) =>
-      setNewTaskPriority(event.target.value as TaskPriority)
-    }
-    className="rounded-lg border border-slate-800 bg-slate-950 px-4 py-2 text-sm text-slate-100 focus:border-purple-500 focus:outline-none disabled:opacity-50"
-  >
-    <option value="LOW">Low Priority</option>
-    <option value="MEDIUM">Medium Priority</option>
-    <option value="HIGH">High Priority</option>
-  </select>
+              <option value="" disabled>
+                Select Project
+              </option>
 
-  {/* Submit button */}
-  <button
-    type="submit"
-    disabled={
-      isAddingTask ||
-      !newTaskTitle.trim() ||
-      !hasSelectedProject
-    }
-    className="flex items-center justify-center gap-2 rounded-lg bg-purple-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-purple-500 disabled:cursor-not-allowed disabled:opacity-50"
-  >
-    <Plus className="h-4 w-4" />
+              {writableProjects.map((project) => (
 
-    {isAddingTask ? 'Adding...' : 'Add Task'}
-  </button>
-</form>
+                <option
+                  key={project.id}
+                  value={project.id}
+                >
+                  {project.name}
+                </option>
+
+              ))}
+
+            </select>
+
+            {/* Priority selection */}
+            <select
+              aria-label="Select priority"
+              value={newTaskPriority}
+              disabled={isAddingTask}
+              onChange={(event) =>
+                setNewTaskPriority(
+                  event.target.value as TaskPriority
+                )
+              }
+              className="rounded-lg border border-slate-800 bg-slate-950 px-4 py-2 text-sm text-slate-100 focus:border-purple-500 focus:outline-none disabled:opacity-50"
+            >
+
+              <option value="LOW">
+                Low Priority
+              </option>
+
+              <option value="MEDIUM">
+                Medium Priority
+              </option>
+
+              <option value="HIGH">
+                High Priority
+              </option>
+
+            </select>
+
+            {/* Submit button */}
+            <button
+              type="submit"
+              disabled={
+                isAddingTask ||
+                !newTaskTitle.trim() ||
+                !hasSelectedProject
+              }
+              className="flex items-center justify-center gap-2 rounded-lg bg-purple-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-purple-500 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+
+              <Plus className="h-4 w-4" />
+
+              {isAddingTask
+                ? 'Adding...'
+                : 'Add Task'}
+
+            </button>
+
+          </form>
+
           {taskError && (
-            <p className="text-sm text-red-400" role="alert">
+
+            <p
+              className="text-sm text-red-400"
+              role="alert"
+            >
               {taskError}
             </p>
+
           )}
+
         </div>
 
+        {/* Kanban board */}
         <KanbanBoard
           tasks={tasks}
           projects={projects}
@@ -563,19 +1151,27 @@ export default function FullstackDashboard() {
           onActivityChange={refreshActivity}
         />
 
+        {/* Paginated project task lists */}
         <div className="space-y-2">
+
           {projects.map((project) => (
+
             <TaskList
               key={project.id}
               projectId={project.id}
               projectName={project.name}
               onTasksLoaded={handleTasksLoaded}
             />
+
           ))}
+
         </div>
+
       </main>
 
+      {/* Activity feed drawer */}
       {activityProject && (
+
         <ActivityFeedDrawer
           key={activityProject.id}
           projectId={activityProject.id}
@@ -583,33 +1179,55 @@ export default function FullstackDashboard() {
           refreshKey={activityRefreshKey}
           onClose={closeActivity}
         />
+
       )}
 
+      {/* Project creation modal */}
       {isModalOpen && (
+
         <CreateProjectModal
-          onClose={() => setIsModalOpen(false)}
+          onClose={() =>
+            setIsModalOpen(false)
+          }
           onProjectCreated={fetchProjects}
         />
+
       )}
 
+      {/* Delete errors and undo notifications */}
       <div className="fixed inset-x-4 bottom-4 z-[60] space-y-2 sm:left-auto sm:right-6 sm:w-96">
+
         {deleteError && (
+
           <div
             role="alert"
             className="rounded-lg border border-red-800 bg-slate-950 px-4 py-3 text-sm text-red-300 shadow-lg"
           >
             {deleteError}
           </div>
+
         )}
 
         {deleteToasts.map((toast) => (
+
           <div
             key={toast.taskId}
             className="flex items-center justify-between gap-4 rounded-lg border border-slate-700 bg-slate-900 px-4 py-3 shadow-lg"
           >
-            <div role="status" className="min-w-0">
-              <p className="text-sm font-semibold text-white">Task Deleted</p>
-              <p className="truncate text-xs text-slate-400">{toast.title}</p>
+
+            <div
+              role="status"
+              className="min-w-0"
+            >
+
+              <p className="text-sm font-semibold text-white">
+                Task Deleted
+              </p>
+
+              <p className="truncate text-xs text-slate-400">
+                {toast.title}
+              </p>
+
             </div>
 
             <button
@@ -619,14 +1237,25 @@ export default function FullstackDashboard() {
               aria-label={`Undo deletion of ${toast.title}`}
               className="shrink-0 rounded-md px-3 py-2 text-sm font-semibold text-purple-300 hover:bg-purple-950 focus-visible:outline focus-visible:outline-purple-400 disabled:opacity-50"
             >
-              {toast.isRestoring ? 'Restoring...' : 'Undo'}
+
+              {toast.isRestoring
+                ? 'Restoring...'
+                : 'Undo'}
+
             </button>
+
           </div>
+
         ))}
+
       </div>
 
+      {/* Live API health indicator */}
       <footer className="border-t border-slate-800 bg-slate-900 px-6 py-3 flex justify-end">
+
         <span
+          role="status"
+          aria-live="polite"
           className={`inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs font-semibold ${
             apiStatus === true
               ? 'border-green-800 bg-green-950 text-green-400'
@@ -635,14 +1264,21 @@ export default function FullstackDashboard() {
                 : 'border-slate-700 bg-slate-800 text-slate-300'
           }`}
         >
-          <span aria-hidden="true">●</span>
+
+          <span aria-hidden="true">
+            ●
+          </span>
+
           {apiStatus === null
             ? 'Checking API...'
             : apiStatus
               ? 'API Connected'
               : 'API Disconnected'}
+
         </span>
+
       </footer>
+
     </div>
   );
 }

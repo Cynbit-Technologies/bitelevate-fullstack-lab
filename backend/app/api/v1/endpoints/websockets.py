@@ -1,3 +1,4 @@
+
 import os
 
 from fastapi import (
@@ -13,11 +14,8 @@ from fastapi import (
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-
 from app.models import User
-
 from app.core.security import decode_access_token
-
 from app.core.websockets import manager
 
 from app.api.deps import (
@@ -58,8 +56,8 @@ def authenticate_websocket(
         token = None
         selected_subprotocol = None
 
-        # Support Authorization headers for
-        # Python clients and testing tools.
+        # Method 1: Authorization header.
+        # Supports Python clients and testing tools.
         authorization = websocket.headers.get(
             "authorization"
         )
@@ -72,6 +70,7 @@ def authenticate_websocket(
             if scheme.lower() == "bearer":
                 token = credentials.strip()
 
+        # Method 2: WebSocket subprotocol.
         # Browser WebSocket APIs cannot set
         # arbitrary Authorization headers.
         if not token:
@@ -87,11 +86,24 @@ def authenticate_websocket(
                 token = protocols[1]
                 selected_subprotocol = "bearer"
 
+        # Method 3: HttpOnly access cookie.
+        # Supports the Next.js browser frontend
+        # without exposing JWT tokens to JavaScript.
+        if not token:
+            if not origin or origin not in allowed_origins:
+                raise WebSocketException(
+                    code=status.WS_1008_POLICY_VIOLATION
+                )
+
+            token = websocket.cookies.get("access_token")
+
+        # Reject unauthenticated connections.
         if not token:
             raise WebSocketException(
                 code=status.WS_1008_POLICY_VIOLATION
             )
 
+        # Validate the JWT access token.
         payload = decode_access_token(token)
 
         if payload is None:

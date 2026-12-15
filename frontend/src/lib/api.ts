@@ -1,6 +1,7 @@
+
 let refreshPromise: Promise<boolean> | null = null;
 
-function refreshSession(): Promise<boolean> {
+export function refreshSession(): Promise<boolean> {
   if (!refreshPromise) {
     refreshPromise = fetch('/api/backend/auth/refresh', {
       method: 'POST',
@@ -66,6 +67,13 @@ export async function apiFetch(
   if (!refreshed) {
     window.location.replace('/login');
     throw new Error('Session expired');
+  }
+
+  if (options.signal?.aborted) {
+    throw new DOMException(
+      'Request aborted',
+      'AbortError'
+    );
   }
 
   response = await fetch(
