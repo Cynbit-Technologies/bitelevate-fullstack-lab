@@ -23,7 +23,18 @@ import KanbanBoard from '@/components/KanbanBoard';
 import TaskList from '@/components/TaskList';
 import ActivityFeedDrawer from '@/components/ActivityFeedDrawer';
 
-import type { Task } from '@/types/task';
+import type {
+  Task,
+  TaskMovedEvent,
+} from '@/types/task';
+
+import {
+  isTaskMovedEvent,
+} from '@/types/task';
+
+import type {
+  ProjectWebSocketMessage,
+} from '@/hooks/useProjectWebSocket';
 
 const API_URL = 'http://localhost:8000';
 
@@ -61,6 +72,8 @@ interface DeleteToast {
 
 export default function FullstackDashboard() {
   const [tasks, setTasks] = useState<Task[]>([]);
+
+  const latestTaskMovements = useRef(new Map<string, TaskMovedEvent>());
 
   const [newTaskTitle, setNewTaskTitle] = useState('');
 
@@ -138,6 +151,82 @@ export default function FullstackDashboard() {
       (previous) => previous + 1
     );
   }, []);
+
+  const handleWebSocketMessage = useCallback(
+  (message: ProjectWebSocketMessage) => {
+    // Ignore unrelated or malformed events.
+    if (!isTaskMovedEvent(message)) {
+      return;
+    }
+
+    const event = message;
+
+    // Ignore events for locally deleted tasks
+    // or deleted projects.
+    if (
+      deletedTaskIds.current.has(event.task_id) ||
+      deletedProjectIds.current.has(event.project_id)
+    ) {
+      return;
+    }
+
+    const previousEvent =
+      latestTaskMovements.current.get(event.task_id);
+
+    // Ignore older movement events.
+    if (
+      previousEvent &&
+      Date.parse(previousEvent.updated_at) >
+        Date.parse(event.updated_at)
+    ) {
+      return;
+    }
+
+    latestTaskMovements.current.set(
+      event.task_id,
+      event
+    );
+
+    // Update the shared dashboard task state.
+    setTasks((previousTasks) =>
+      previousTasks.map((task) => {
+        if (
+          task.id !== event.task_id ||
+          task.project_id !== event.project_id
+        ) {
+          return task;
+        }
+
+        // Prevent older events from overwriting
+        // newer task updates.
+        if (
+          task.updated_at &&
+          Date.parse(task.updated_at) >
+            Date.parse(event.updated_at)
+        ) {
+          return task;
+        }
+
+        if (
+          task.status === event.new_status &&
+          task.updated_at === event.updated_at
+        ) {
+          return task;
+        }
+
+        return {
+          ...task,
+          status: event.new_status,
+          updated_at: event.updated_at,
+        };
+      })
+    );
+
+    // Refresh the activity feed for remote movements.
+    refreshActivity();
+  },
+  [refreshActivity]
+);
 
   const closeActivity = useCallback(() => {
     setActivityProjectId(null);
@@ -354,34 +443,58 @@ export default function FullstackDashboard() {
   }, []);
 
   const handleTasksLoaded = useCallback(
-    (newTasks: Task[]) => {
-      // A page requested before deletion may
-      // still contain the deleted task.
-      const visibleTasks = newTasks.filter(
+  (newTasks: Task[]) => {
+    const visibleTasks = newTasks
+      .filter(
         (task) =>
           !deletedTaskIds.current.has(task.id) &&
           !deletedProjectIds.current.has(
             task.project_id
           )
+      )
+      .map((task) => {
+        const movement =
+          latestTaskMovements.current.get(task.id);
+
+        if (
+          !movement ||
+          movement.project_id !== task.project_id
+        ) {
+          return task;
+        }
+
+        if (
+          task.updated_at &&
+          Date.parse(task.updated_at) >
+            Date.parse(movement.updated_at)
+        ) {
+          return task;
+        }
+
+        return {
+          ...task,
+          status: movement.new_status,
+          updated_at: movement.updated_at,
+        };
+      });
+
+    setTasks((previousTasks) => {
+      const existingIds = new Set(
+        previousTasks.map((task) => task.id)
       );
 
-      setTasks((previousTasks) => {
-        const existingIds = new Set(
-          previousTasks.map((task) => task.id)
-        );
+      const uniqueTasks = visibleTasks.filter(
+        (task) => !existingIds.has(task.id)
+      );
 
-        const uniqueTasks = visibleTasks.filter(
-          (task) => !existingIds.has(task.id)
-        );
-
-        return [
-          ...previousTasks,
-          ...uniqueTasks,
-        ];
-      });
-    },
-    []
-  );
+      return [
+        ...previousTasks,
+        ...uniqueTasks,
+      ];
+    });
+  },
+  []
+);
 
   function dismissDeleteToast(taskId: string) {
     toastProjects.current.delete(taskId);
@@ -851,6 +964,7 @@ export default function FullstackDashboard() {
 
               <ProjectWebSocketConnections
                 projects={projects}
+                onMessage={handleWebSocketMessage}
               />
 
             </div>
@@ -1143,13 +1257,14 @@ export default function FullstackDashboard() {
         </div>
 
         {/* Kanban board */}
-        <KanbanBoard
-          tasks={tasks}
-          projects={projects}
-          setTasks={setTasks}
-          onDeleteTask={deleteTask}
-          onActivityChange={refreshActivity}
-        />
+     <KanbanBoard
+      tasks={tasks}
+      projects={projects}
+      setTasks={setTasks}
+      onDeleteTask={deleteTask}
+      onActivityChange={refreshActivity}
+      latestTaskMovements={latestTaskMovements}
+      />
 
         {/* Paginated project task lists */}
         <div className="space-y-2">

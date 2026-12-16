@@ -1,7 +1,7 @@
 
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { apiFetch } from '@/lib/api';
 
 export type WebSocketStatus =
@@ -16,6 +16,10 @@ export interface ProjectWebSocketMessage {
   [key: string]: unknown;
 }
 
+export type ProjectWebSocketMessageHandler = (
+  message: ProjectWebSocketMessage
+) => void;
+
 const INITIAL_RECONNECT_DELAY = 1_000;
 const MAX_RECONNECT_DELAY = 30_000;
 
@@ -28,13 +32,22 @@ const WS_URL =
   'ws://localhost:8000';
 
 export function useProjectWebSocket(
-  projectId: string | null
+  projectId: string | null,
+  onMessage?: ProjectWebSocketMessageHandler
 ) {
   const [status, setStatus] =
     useState<WebSocketStatus>('disconnected');
 
   const [lastMessage, setLastMessage] =
     useState<ProjectWebSocketMessage | null>(null);
+
+  // Keep the latest callback without reconnecting
+  // whenever the parent component re-renders.
+  const onMessageRef = useRef(onMessage);
+
+  useEffect(() => {
+    onMessageRef.current = onMessage;
+  }, [onMessage]);
 
   useEffect(() => {
     setLastMessage(null);
@@ -106,7 +119,7 @@ export function useProjectWebSocket(
 
       setStatus('reconnecting');
 
-      // Wait for the online event if the browser is offline.
+      // Wait for the online event if offline.
       if (!navigator.onLine) return;
 
       const delay = Math.min(
@@ -202,7 +215,7 @@ export function useProjectWebSocket(
       }, CONNECTION_TIMEOUT);
 
       try {
-        // Verify the session and project access.
+        // Verify session and project access.
         // apiFetch automatically refreshes expired tokens.
         const response = await apiFetch(
           `/api/v1/projects/${encodeURIComponent(
@@ -266,57 +279,72 @@ export function useProjectWebSocket(
             return;
           }
 
+          let message: unknown;
+
           try {
-            const message: unknown =
-              JSON.parse(event.data);
-
-            if (
-              typeof message !== 'object' ||
-              message === null ||
-              !('type' in message) ||
-              typeof message.type !== 'string'
-            ) {
-              return;
-            }
-
-            const data =
-              message as ProjectWebSocketMessage;
-
-            if (
-              data.type === 'connection_established' &&
-              data.project_id === activeProjectId
-            ) {
-              window.clearTimeout(connectionTimer);
-              connectionTimer = undefined;
-
-              reconnectAttempts = 0;
-
-              setStatus('connected');
-              startHeartbeat(currentSocket);
-
-              return;
-            }
-
-            if (data.type === 'pong') {
-              window.clearTimeout(pongTimer);
-              pongTimer = undefined;
-
-              return;
-            }
-
-            // Ignore events belonging to another project.
-            if (
-              data.project_id &&
-              data.project_id !== activeProjectId
-            ) {
-              return;
-            }
-
-            // Available for future real-time task updates.
-            setLastMessage(data);
-
+            message = JSON.parse(event.data);
           } catch {
-            // Ignore malformed WebSocket messages.
+            // Ignore malformed JSON messages.
+            return;
+          }
+
+          if (
+            typeof message !== 'object' ||
+            message === null ||
+            !('type' in message) ||
+            typeof message.type !== 'string'
+          ) {
+            return;
+          }
+
+          const data =
+            message as ProjectWebSocketMessage;
+
+          // Handle connection confirmation.
+          if (data.type === 'connection_established') {
+            if (data.project_id !== activeProjectId) {
+              return;
+            }
+
+            window.clearTimeout(connectionTimer);
+            connectionTimer = undefined;
+
+            reconnectAttempts = 0;
+
+            setStatus('connected');
+            startHeartbeat(currentSocket);
+
+            return;
+          }
+
+          // Handle heartbeat responses.
+          if (data.type === 'pong') {
+            window.clearTimeout(pongTimer);
+            pongTimer = undefined;
+
+            return;
+          }
+
+          // Ignore events belonging to another project.
+          if (
+            data.project_id !== undefined &&
+            data.project_id !== activeProjectId
+          ) {
+            return;
+          }
+
+          // Preserve the existing lastMessage functionality.
+          setLastMessage(data);
+
+          // Deliver every application event directly.
+          // React state batching must not discard events.
+          try {
+            onMessageRef.current?.(data);
+          } catch (error) {
+            console.error(
+              'WebSocket event handler failed:',
+              error
+            );
           }
         };
 

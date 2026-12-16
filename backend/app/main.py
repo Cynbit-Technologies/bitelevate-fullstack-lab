@@ -1,11 +1,11 @@
+
 from app.core import config
 
 import os
+import logging
 
 from datetime import datetime, timezone
 from typing import List, Optional
-
-
 
 from app.services.audit_service import (
     get_task_snapshot,
@@ -27,6 +27,9 @@ from fastapi.responses import JSONResponse
 from fastapi.exception_handlers import (
     request_validation_exception_handler,
 )
+from fastapi.encoders import jsonable_encoder
+
+from starlette.concurrency import run_in_threadpool
 
 from sqlalchemy.orm import (
     Session,
@@ -40,6 +43,8 @@ from app.api.v1.endpoints.auth import router as auth_router
 from app.api.v1.endpoints.websockets import (
     router as websocket_router,
 )
+
+from app.core.websockets import manager
 
 from app.api.deps import (
     get_current_user,
@@ -80,6 +85,10 @@ from app.schemas import (
 )
 
 
+# Application logger
+logger = logging.getLogger(__name__)
+
+
 # Initialize database tables
 Base.metadata.create_all(bind=engine)
 
@@ -115,6 +124,7 @@ app.include_router(auth_router)
 
 # WebSocket router
 app.include_router(websocket_router)
+
 
 # Secure authentication validation error handling
 @app.exception_handler(RequestValidationError)
@@ -243,6 +253,7 @@ def create_project(
         update={"role": ProjectRole.ADMIN}
     )
 
+
 @app.get(
     "/api/v1/projects",
     response_model=List[ProjectResponse],
@@ -277,6 +288,8 @@ def list_projects(
         )
         for project, role in results
     ]
+
+
 @app.delete(
     "/api/v1/projects/{project_id}",
     status_code=204,
@@ -307,6 +320,8 @@ def delete_project(
         raise
 
     return Response(status_code=204)
+
+
 # Project activity feed
 @app.get(
     "/api/v1/projects/{project_id}/activity",
@@ -342,6 +357,7 @@ def get_project_activity(
     )
 
     return activity
+
 
 # Tasks
 @app.post(
@@ -391,6 +407,7 @@ def create_task(
 
     return task
 
+
 @app.get(
     "/api/v1/tasks",
     response_model=List[TaskResponse],
@@ -427,6 +444,7 @@ def list_tasks(
         )
 
     return query.all()
+
 
 # Cursor-based pagination
 @app.get(
@@ -470,73 +488,133 @@ def list_project_tasks(
     )
 
 
-# Update task
+# Update task with real-time WebSocket broadcasting
 @app.patch(
     "/api/v1/tasks/{task_id}",
     response_model=TaskResponse,
 )
-def update_task(
+async def update_task(
     task_id: str,
     task_up: TaskUpdate,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    task = (
-        db.query(Task)
-        .filter(
-            Task.id == task_id,
-            Task.deleted_at.is_(None),
-        )
-        .with_for_update()
-        .first()
-    )
-
-    if task is None:
-        raise HTTPException(
-            status_code=404,
-            detail="Task not found",
+    def persist_task_update():
+        task = (
+            db.query(Task)
+            .filter(
+                Task.id == task_id,
+                Task.deleted_at.is_(None),
+            )
+            .with_for_update()
+            .first()
         )
 
-    check_project_permission(
-        db=db,
-        project_id=task.project_id,
-        user_id=current_user.id,
-        allowed_roles=WRITE_ROLES,
-    )
+        if task is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Task not found",
+            )
 
-    # Capture values before modifying the task.
-    previous_values = get_task_snapshot(task)
-
-    try:
-        if task_up.title is not None:
-            task.title = task_up.title
-
-        if task_up.description is not None:
-            task.description = task_up.description
-
-        if task_up.status is not None:
-            task.status = task_up.status
-
-        if task_up.priority is not None:
-            task.priority = task_up.priority
-
-        # Automatically record all changed fields.
-        record_task_updated(
+        # Preserve existing role-based access control.
+        check_project_permission(
             db=db,
-            task=task,
-            actor=current_user,
-            previous_values=previous_values,
+            project_id=task.project_id,
+            user_id=current_user.id,
+            allowed_roles=WRITE_ROLES,
         )
 
-        db.commit()
+        # Capture values before modifying the task.
+        previous_values = get_task_snapshot(task)
 
-    except Exception:
-        db.rollback()
-        raise
+        # Capture the original status for movement detection.
+        previous_status = task.status
 
-    db.refresh(task)
+        event = None
 
-    return task
+        try:
+            if task_up.title is not None:
+                task.title = task_up.title
+
+            if task_up.description is not None:
+                task.description = task_up.description
+
+            if task_up.status is not None:
+                task.status = task_up.status
+
+            if task_up.priority is not None:
+                task.priority = task_up.priority
+
+            # Preserve existing audit logging.
+            record_task_updated(
+                db=db,
+                task=task,
+                actor=current_user,
+                previous_values=previous_values,
+            )
+
+            # Flush changes to obtain the updated timestamp.
+            db.flush()
+            db.refresh(task)
+
+            # Generate an event only when the task actually
+            # moves from one Kanban column to another.
+            if previous_status != task.status:
+                event = jsonable_encoder({
+                    "type": "TASK_MOVED",
+                    "project_id": task.project_id,
+                    "task_id": task.id,
+                    "old_status": previous_status,
+                    "new_status": task.status,
+                    "updated_at": task.updated_at,
+                    "actor_id": current_user.id,
+                })
+
+            # Serialize the response while the database
+            # session is still active.
+            response = TaskResponse.model_validate(task)
+
+            # Save the task and audit log atomically.
+            db.commit()
+
+        except Exception:
+            db.rollback()
+            raise
+
+        return response, event
+
+    # Execute synchronous SQLAlchemy operations in a
+    # worker thread to avoid blocking the event loop.
+    response, event = await run_in_threadpool(
+        persist_task_update
+    )
+
+    # Broadcast only after the database commit succeeds.
+    if event is not None:
+        try:
+            await manager.broadcast_to_project(
+                project_id=event["project_id"],
+                event=event,
+            )
+
+            logger.info(
+                "TASK_MOVED broadcast: task=%s project=%s %s -> %s",
+                event["task_id"],
+                event["project_id"],
+                event["old_status"],
+                event["new_status"],
+            )
+
+        except Exception:
+            # A WebSocket failure must not invalidate
+            # an already committed database update.
+            logger.exception(
+                "Failed to broadcast TASK_MOVED for task %s",
+                task_id,
+            )
+
+    return response
+
 
 # Soft delete task
 @app.delete(
@@ -572,6 +650,7 @@ def delete_task(
 
     return Response(status_code=204)
 
+
 # Restore soft-deleted task
 @app.post(
     "/api/v1/tasks/{task_id}/restore",
@@ -604,6 +683,7 @@ def restore_task(
         db.refresh(task)
 
     return task
+
 
 # Subtasks
 @app.post(
@@ -649,6 +729,7 @@ def create_subtask(
     db.refresh(subtask)
 
     return subtask
+
 
 @app.patch(
     "/api/v1/subtasks/{subtask_id}",

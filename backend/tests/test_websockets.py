@@ -756,3 +756,352 @@ def test_websocket_authorization_header_takes_precedence(
         assert websocket.receive_json() == {
             "type": "pong"
         }
+
+
+# ==========================================
+# REAL-TIME TASK MOVEMENT TESTS
+# ==========================================
+
+
+def create_movement_test_task(client, project_id):
+    response = client.post(
+        "/api/v1/tasks",
+        json={
+            "title": "Collaborative task",
+            "project_id": project_id,
+            "status": "TODO",
+            "priority": "MEDIUM",
+        },
+    )
+
+    assert response.status_code == 200, response.text
+
+    return response.json()
+
+
+def test_task_movement_broadcast_to_multiple_clients(
+    authenticated_client,
+    project_ids,
+):
+    project_id = project_ids[0]
+
+    task = create_movement_test_task(
+        authenticated_client,
+        project_id,
+    )
+
+    task_id = task["id"]
+
+    with connect_client(
+        authenticated_client,
+        project_id,
+    ) as client_one:
+
+        assert_connected(client_one, project_id)
+
+        with connect_client(
+            authenticated_client,
+            project_id,
+        ) as client_two:
+
+            assert_connected(client_two, project_id)
+
+            response = authenticated_client.patch(
+                f"/api/v1/tasks/{task_id}",
+                json={"status": "IN_PROGRESS"},
+            )
+
+            assert response.status_code == 200, response.text
+
+            updated_task = response.json()
+
+            assert updated_task["status"] == "IN_PROGRESS"
+
+            token = authenticated_client.headers[
+                "Authorization"
+            ].split(" ", 1)[1]
+
+            payload = decode_access_token(token)
+
+            assert payload is not None
+
+            expected_event = {
+                "type": "TASK_MOVED",
+                "project_id": project_id,
+                "task_id": task_id,
+                "old_status": "TODO",
+                "new_status": "IN_PROGRESS",
+                "updated_at": updated_task["updated_at"],
+                "actor_id": payload["sub"],
+            }
+
+            client_one.send_text("ping")
+            client_two.send_text("ping")
+
+            assert client_one.receive_json() == expected_event
+            assert client_two.receive_json() == expected_event
+
+            assert client_one.receive_json() == {
+                "type": "pong"
+            }
+
+            assert client_two.receive_json() == {
+                "type": "pong"
+            }
+
+
+def test_task_movement_project_isolation(
+    authenticated_client,
+    project_ids,
+):
+    project_a, project_b = project_ids
+
+    task = create_movement_test_task(
+        authenticated_client,
+        project_a,
+    )
+
+    task_id = task["id"]
+
+    with connect_client(
+        authenticated_client,
+        project_a,
+    ) as client_a:
+
+        assert_connected(client_a, project_a)
+
+        with connect_client(
+            authenticated_client,
+            project_b,
+        ) as client_b:
+
+            assert_connected(client_b, project_b)
+
+            response = authenticated_client.patch(
+                f"/api/v1/tasks/{task_id}",
+                json={"status": "DONE"},
+            )
+
+            assert response.status_code == 200, response.text
+
+            client_a.send_text("ping")
+            client_b.send_text("ping")
+
+            event = client_a.receive_json()
+
+            assert event["type"] == "TASK_MOVED"
+            assert event["project_id"] == project_a
+            assert event["task_id"] == task_id
+            assert event["old_status"] == "TODO"
+            assert event["new_status"] == "DONE"
+
+            assert client_a.receive_json() == {
+                "type": "pong"
+            }
+
+            # Project B must not receive the movement.
+            assert client_b.receive_json() == {
+                "type": "pong"
+            }
+
+
+def test_unchanged_task_status_does_not_broadcast(
+    authenticated_client,
+    project_ids,
+):
+    project_id = project_ids[0]
+
+    task = create_movement_test_task(
+        authenticated_client,
+        project_id,
+    )
+
+    with connect_client(
+        authenticated_client,
+        project_id,
+    ) as websocket:
+
+        assert_connected(websocket, project_id)
+
+        response = authenticated_client.patch(
+            f"/api/v1/tasks/{task['id']}",
+            json={"status": "TODO"},
+        )
+
+        assert response.status_code == 200, response.text
+
+        websocket.send_text("ping")
+
+        assert websocket.receive_json() == {
+            "type": "pong"
+        }
+
+
+def test_priority_update_does_not_broadcast_task_moved(
+    authenticated_client,
+    project_ids,
+):
+    project_id = project_ids[0]
+
+    task = create_movement_test_task(
+        authenticated_client,
+        project_id,
+    )
+
+    with connect_client(
+        authenticated_client,
+        project_id,
+    ) as websocket:
+
+        assert_connected(websocket, project_id)
+
+        response = authenticated_client.patch(
+            f"/api/v1/tasks/{task['id']}",
+            json={"priority": "HIGH"},
+        )
+
+        assert response.status_code == 200, response.text
+
+        assert response.json()["priority"] == "HIGH"
+
+        websocket.send_text("ping")
+
+        assert websocket.receive_json() == {
+            "type": "pong"
+        }
+
+
+def test_unauthorized_task_movement_does_not_broadcast(
+    authenticated_client,
+    project_ids,
+):
+    project_id = project_ids[0]
+
+    task = create_movement_test_task(
+        authenticated_client,
+        project_id,
+    )
+
+    original_authorization = authenticated_client.headers[
+        "Authorization"
+    ]
+
+    credentials = {
+        "email": f"outsider-{uuid.uuid4().hex[:8]}@example.com",
+        "password": "Secure@123",
+    }
+
+    registration = authenticated_client.post(
+        "/api/v1/auth/register",
+        json={
+            "name": "Unauthorized User",
+            **credentials,
+        },
+    )
+
+    assert registration.status_code == 201
+
+    login = authenticated_client.post(
+        "/api/v1/auth/login",
+        json=credentials,
+    )
+
+    assert login.status_code == 200
+
+    outsider_token = login.json()["access_token"]
+
+    authenticated_client.headers[
+        "Authorization"
+    ] = original_authorization
+
+    with connect_client(
+        authenticated_client,
+        project_id,
+    ) as websocket:
+
+        assert_connected(websocket, project_id)
+
+        try:
+            authenticated_client.headers[
+                "Authorization"
+            ] = f"Bearer {outsider_token}"
+
+            response = authenticated_client.patch(
+                f"/api/v1/tasks/{task['id']}",
+                json={"status": "DONE"},
+            )
+
+            assert response.status_code == 403
+
+            websocket.send_text("ping")
+
+            assert websocket.receive_json() == {
+                "type": "pong"
+            }
+
+        finally:
+            authenticated_client.headers[
+                "Authorization"
+            ] = original_authorization
+
+
+def test_failed_task_commit_does_not_broadcast(
+    authenticated_client,
+    project_ids,
+    monkeypatch,
+):
+    from sqlalchemy.orm import Session
+
+    project_id = project_ids[0]
+
+    task = create_movement_test_task(
+        authenticated_client,
+        project_id,
+    )
+
+    def fail_commit(self):
+        raise RuntimeError("Simulated database commit failure")
+
+    with connect_client(
+        authenticated_client,
+        project_id,
+    ) as websocket:
+
+        assert_connected(websocket, project_id)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                Session,
+                "commit",
+                fail_commit,
+            )
+
+            with pytest.raises(
+                RuntimeError,
+                match="Simulated database commit failure",
+            ):
+                authenticated_client.patch(
+                    f"/api/v1/tasks/{task['id']}",
+                    json={"status": "DONE"},
+                )
+
+        websocket.send_text("ping")
+
+        assert websocket.receive_json() == {
+            "type": "pong"
+        }
+
+        # Verify the failed update was rolled back.
+        response = authenticated_client.get(
+            f"/api/v1/projects/{project_id}/tasks"
+        )
+
+        assert response.status_code == 200
+
+        persisted_task = next(
+            item
+            for item in response.json()["items"]
+            if item["id"] == task["id"]
+        )
+
+        assert persisted_task["status"] == "TODO"

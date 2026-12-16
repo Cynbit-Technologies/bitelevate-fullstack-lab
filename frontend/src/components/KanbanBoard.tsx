@@ -1,12 +1,11 @@
-
 'use client';
 
 import { apiFetch } from '@/lib/api';
 
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { Dispatch, DragEvent, SetStateAction } from 'react';
 
-import type { Subtask, Task, TaskStatus } from '@/types/task';
+import type { Subtask, Task, TaskStatus, TaskMovedEvent } from '@/types/task';
 
 import TaskCard from './TaskCard';
 import TaskModal from './TaskModal';
@@ -25,6 +24,7 @@ interface KanbanBoardProps {
   setTasks: Dispatch<SetStateAction<Task[]>>;
   onDeleteTask: (task: Task) => Promise<void>;
   onActivityChange?: () => void;
+  latestTaskMovements: { current: Map<string, TaskMovedEvent> };
 }
 
 const columns: {
@@ -55,12 +55,63 @@ export default function KanbanBoard({
   setTasks,
   onDeleteTask,
   onActivityChange,
+  latestTaskMovements,
 }: KanbanBoardProps) {
   const [draggedTaskId, setDraggedTaskId] =
     useState<string | null>(null);
 
-  const [recentlyMovedTaskId, setRecentlyMovedTaskId] =
-    useState<string | null>(null);
+  const [highlightedTaskIds, setHighlightedTaskIds] =
+    useState<Set<string>>(new Set());
+  const highlightTimers = useRef(new Map<string, number>());
+  const previousTasksRef = useRef(new Map<string, Task>());
+  const localTransitions = useRef(new Map<string, TaskStatus>());
+
+  useEffect(() => {
+    const previous = previousTasksRef.current;
+    const changed: string[] = [];
+
+    for (const task of tasks) {
+      const old = previous.get(task.id);
+      if (!old || old.status === task.status) continue;
+
+      if (localTransitions.current.get(task.id) === task.status) {
+        localTransitions.current.delete(task.id);
+        continue;
+      }
+
+      localTransitions.current.delete(task.id);
+      changed.push(task.id);
+    }
+
+    previousTasksRef.current = new Map(
+      tasks.map((task) => [task.id, task])
+    );
+
+    if (!changed.length) return;
+
+    setHighlightedTaskIds((current) => new Set([...current, ...changed]));
+
+    for (const id of changed) {
+      window.clearTimeout(highlightTimers.current.get(id));
+      const timer = window.setTimeout(() => {
+        highlightTimers.current.delete(id);
+        setHighlightedTaskIds((current) => {
+          const next = new Set(current);
+          next.delete(id);
+          return next;
+        });
+      }, 900);
+      highlightTimers.current.set(id, timer);
+    }
+  }, [tasks]);
+
+  useEffect(() => {
+    const timers = highlightTimers.current;
+    return () => {
+      for (const timer of timers.values()) window.clearTimeout(timer);
+      timers.clear();
+    };
+  }, []);
 
   const [selectedTaskId, setSelectedTaskId] =
     useState<string | null>(null);
@@ -155,7 +206,11 @@ export default function KanbanBoard({
             ? {
                 ...item,
                 priority: updatedTask.priority,
-                updated_at: updatedTask.updated_at,
+                updated_at:
+                  item.updated_at && updatedTask.updated_at &&
+                  Date.parse(item.updated_at) > Date.parse(updatedTask.updated_at)
+                    ? item.updated_at
+                    : updatedTask.updated_at ?? item.updated_at,
               }
             : item
         )
@@ -263,6 +318,9 @@ export default function KanbanBoard({
       (previous) => new Set([...previous, taskId])
     );
 
+    const movementAtStart = latestTaskMovements.current.get(taskId);
+    localTransitions.current.set(taskId, newStatus);
+
     // Optimistic UI update.
     setTasks((previousTasks) =>
       previousTasks.map((item) =>
@@ -272,14 +330,7 @@ export default function KanbanBoard({
       )
     );
 
-    setRecentlyMovedTaskId(taskId);
     setDraggedTaskId(null);
-
-    window.setTimeout(() => {
-      setRecentlyMovedTaskId((currentId) =>
-        currentId === taskId ? null : currentId
-      );
-    }, 500);
 
     try {
       const response = await apiFetch(
@@ -322,6 +373,14 @@ export default function KanbanBoard({
         previousTasks.map((item) => {
           if (item.id !== taskId) return item;
 
+          const latest = latestTaskMovements.current.get(taskId);
+          if (
+            latest && latest !== movementAtStart &&
+            Date.parse(latest.updated_at) >= Date.parse(updatedAt)
+          ) {
+            return item;
+          }
+
           if (
             item.updated_at &&
             new Date(updatedAt).getTime() <
@@ -348,10 +407,15 @@ export default function KanbanBoard({
         const previousStatus = rollbackCache.current.get(taskId);
 
         if (previousStatus) {
+          const latest = latestTaskMovements.current.get(taskId);
+          const authoritativeMovement = latest && latest !== movementAtStart;
+          if (!authoritativeMovement) {
+            localTransitions.current.set(taskId, previousStatus);
+          }
           setTasks((previousTasks) =>
             previousTasks.map((item) =>
-              item.id === taskId
-                ? { ...item, status: previousStatus }
+              item.id === taskId && !authoritativeMovement && item.status === newStatus && item.updated_at === task.updated_at
+                 ? { ...item, status: previousStatus }
                 : item
             )
           );
@@ -440,8 +504,8 @@ export default function KanbanBoard({
                             ? 'scale-95 opacity-40'
                             : ''
                         } ${
-                          recentlyMovedTaskId === task.id
-                            ? 'animate-pulse'
+                          highlightedTaskIds.has(task.id)
+                             ? 'rounded-lg ring-2 ring-emerald-400/70 shadow-lg shadow-emerald-500/20'
                             : ''
                         }`}
                       >

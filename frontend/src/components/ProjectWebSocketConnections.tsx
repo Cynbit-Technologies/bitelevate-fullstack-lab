@@ -13,6 +13,7 @@ import {
 
 import type {
   WebSocketStatus,
+  ProjectWebSocketMessageHandler,
 } from '@/hooks/useProjectWebSocket';
 
 import WebSocketStatusPill from './WebSocketStatusPill';
@@ -31,15 +32,21 @@ interface ProjectConnectionProps {
   ) => void;
 
   onRemove: (projectId: string) => void;
+
+  onMessage?: ProjectWebSocketMessageHandler;
 }
 
 function ProjectConnection({
   projectId,
   onStatusChange,
   onRemove,
+  onMessage,
 }: ProjectConnectionProps) {
-  const { status } =
-    useProjectWebSocket(projectId);
+  // Receive both connection status and application events.
+  const { status } = useProjectWebSocket(
+    projectId,
+    onMessage
+  );
 
   useEffect(() => {
     onStatusChange(projectId, status);
@@ -60,10 +67,13 @@ function ProjectConnection({
 
 interface ProjectWebSocketConnectionsProps {
   projects: Project[];
+
+  onMessage?: ProjectWebSocketMessageHandler;
 }
 
 export default function ProjectWebSocketConnections({
   projects,
+  onMessage,
 }: ProjectWebSocketConnectionsProps) {
   const [statuses, setStatuses] = useState<
     Record<string, WebSocketStatus>
@@ -149,6 +159,7 @@ export default function ProjectWebSocketConnections({
           projectId={project.id}
           onStatusChange={handleStatusChange}
           onRemove={handleRemove}
+          onMessage={onMessage}
         />
       ))}
 
