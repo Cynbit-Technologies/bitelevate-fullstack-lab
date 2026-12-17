@@ -1,12 +1,12 @@
+import asyncio
 import threading
 import uuid
 
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
-from sqlalchemy.orm import Session as SQLAlchemySession
 
-from app.models import Task, TaskStatus
+from app.core.websockets import manager
 
 
 @pytest.fixture
@@ -18,8 +18,8 @@ def task_id(authenticated_client):
         "/api/v1/workspaces",
         json={
             "name": "Bug Test Workspace",
-            "slug": f"bug-test-{uuid.uuid4().hex[:8]}"
-        }
+            "slug": f"bug-test-{uuid.uuid4().hex[:8]}",
+        },
     )
 
     assert workspace.status_code == 200, workspace.text
@@ -30,8 +30,8 @@ def task_id(authenticated_client):
         json={
             "name": "Bug Test Project",
             "client_name": "Test Client",
-            "workspace_id": workspace.json()["id"]
-        }
+            "workspace_id": workspace.json()["id"],
+        },
     )
 
     assert project.status_code == 200, project.text
@@ -42,8 +42,8 @@ def task_id(authenticated_client):
         json={
             "title": "Test Task Status Updates",
             "status": "TODO",
-            "project_id": project.json()["id"]
-        }
+            "project_id": project.json()["id"],
+        },
     )
 
     assert task.status_code == 200, task.text
@@ -53,15 +53,15 @@ def task_id(authenticated_client):
 
 def test_disappearing_task_bug(
     authenticated_client,
-    task_id
+    task_id,
 ):
     client = authenticated_client
 
     response = client.patch(
         f"/api/v1/tasks/{task_id}",
         json={
-            "status": "in_progress"
-        }
+            "status": "in_progress",
+        },
     )
 
     print("Status Code:", response.status_code)
@@ -74,73 +74,65 @@ def test_disappearing_task_bug(
 def test_rapid_status_updates_concurrency(
     monkeypatch,
     authenticated_client,
-    task_id
+    task_id,
 ):
     client = authenticated_client
 
     # Reset the initial task status.
     reset_response = client.patch(
         f"/api/v1/tasks/{task_id}",
-        json={"status": "TODO"}
+        json={"status": "TODO"},
     )
 
     assert reset_response.status_code == 200
 
     first_request_delayed = threading.Event()
-    second_request_completed = threading.Event()
+    release_first_request = threading.Event()
+    delay_completed = threading.Event()
 
-    original_commit = SQLAlchemySession.commit
+    original_broadcast = manager.broadcast_to_project
 
-    def delayed_commit(session):
+    async def delayed_broadcast(project_id, event):
 
-        dirty_tasks = [
-            obj for obj in session.dirty
-            if isinstance(obj, Task)
-            and obj.id == task_id
-        ]
-
-        is_first_request = any(
-            obj.status == TaskStatus.IN_PROGRESS
-            for obj in dirty_tasks
+        # Preserve normal WebSocket broadcasting.
+        await original_broadcast(
+            project_id=project_id,
+            event=event,
         )
 
-        is_second_request = any(
-            obj.status == TaskStatus.DONE
-            for obj in dirty_tasks
-        )
-
-        if is_first_request:
-            # Pause the older request before committing.
+        # Delay the older response after its transaction
+        # has committed and its event has been broadcast.
+        if (
+            event.get("type") == "TASK_MOVED"
+            and event.get("task_id") == task_id
+            and event.get("new_status") == "IN_PROGRESS"
+        ):
             first_request_delayed.set()
 
-            assert second_request_completed.wait(
-                timeout=5
+            released = await asyncio.to_thread(
+                release_first_request.wait,
+                10,
             )
 
-        result = original_commit(session)
-
-        if is_second_request:
-            # The newer request has committed.
-            second_request_completed.set()
-
-        return result
+            if released:
+                delay_completed.set()
 
     monkeypatch.setattr(
-        SQLAlchemySession,
-        "commit",
-        delayed_commit
+        manager,
+        "broadcast_to_project",
+        delayed_broadcast,
     )
 
     def move_to_in_progress():
         return client.patch(
             f"/api/v1/tasks/{task_id}",
-            json={"status": "IN_PROGRESS"}
+            json={"status": "IN_PROGRESS"},
         )
 
     def move_to_done():
         return client.patch(
             f"/api/v1/tasks/{task_id}",
-            json={"status": "DONE"}
+            json={"status": "DONE"},
         )
 
     with ThreadPoolExecutor(max_workers=2) as executor:
@@ -149,19 +141,38 @@ def test_rapid_status_updates_concurrency(
             move_to_in_progress
         )
 
-        assert first_request_delayed.wait(timeout=5)
+        try:
+            assert first_request_delayed.wait(timeout=5), (
+                "First request did not reach the "
+                "post-commit broadcast stage"
+            )
 
-        second_future = executor.submit(
-            move_to_done
-        )
+            assert not first_future.done()
 
-        second_response = second_future.result(
-            timeout=10
-        )
+            # Send a newer update while the older
+            # request is still waiting to respond.
+            second_future = executor.submit(
+                move_to_done
+            )
+
+            second_response = second_future.result(
+                timeout=10
+            )
+
+            assert second_response.status_code == 200
+            assert second_response.json()["status"] == "DONE"
+
+            # The newer response must arrive first.
+            assert not first_future.done()
+
+        finally:
+            release_first_request.set()
 
         first_response = first_future.result(
             timeout=10
         )
+
+    assert delay_completed.is_set()
 
     print("First response:", first_response.json())
     print("Second response:", second_response.json())
@@ -169,17 +180,22 @@ def test_rapid_status_updates_concurrency(
     assert first_response.status_code == 200
     assert second_response.status_code == 200
 
+    assert first_response.json()["status"] == "IN_PROGRESS"
+    assert second_response.json()["status"] == "DONE"
+
     # Verify the final database state.
     final_response = client.get("/api/v1/tasks")
 
     assert final_response.status_code == 200
 
     final_task = next(
-        task for task in final_response.json()
+        task
+        for task in final_response.json()
         if task["id"] == task_id
     )
 
     print("Final task status:", final_task["status"])
 
-    # Reproduce the existing stale-write race condition.
-    assert final_task["status"] == "IN_PROGRESS"
+    # A delayed older response must not overwrite
+    # the newer committed database state.
+    assert final_task["status"] == "DONE"

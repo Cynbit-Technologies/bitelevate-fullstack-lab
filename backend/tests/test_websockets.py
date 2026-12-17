@@ -68,6 +68,19 @@ def assert_connected(websocket, project_id):
         "project_id": project_id,
     }
 
+    event = websocket.receive_json()
+
+    if event["type"] == "USER_JOINED":
+        assert event["project_id"] == project_id
+        assert "id" in event["user"]
+        assert "name" in event["user"]
+        event = websocket.receive_json()
+
+    assert event["type"] == "PRESENCE_SYNC"
+    assert event["project_id"] == project_id
+    assert isinstance(event["users"], list)
+    assert len(event["users"]) >= 1
+
 
 # ==========================================
 # CONNECTION TESTS
@@ -312,6 +325,12 @@ def test_multiple_clients_receive_broadcast(
         ) as client_two:
 
             assert_connected(client_two, project_id)
+
+            # The existing connection receives a presence sync.
+            presence = client_one.receive_json()
+            assert presence["type"] == "PRESENCE_SYNC"
+            assert presence["project_id"] == project_id
+            assert len(presence["users"]) == 1
 
             authenticated_client.portal.call(
                 manager.broadcast_to_project,
@@ -805,6 +824,12 @@ def test_task_movement_broadcast_to_multiple_clients(
         ) as client_two:
 
             assert_connected(client_two, project_id)
+
+            # The existing connection receives a presence sync.
+            presence = client_one.receive_json()
+            assert presence["type"] == "PRESENCE_SYNC"
+            assert presence["project_id"] == project_id
+            assert len(presence["users"]) == 1
 
             response = authenticated_client.patch(
                 f"/api/v1/tasks/{task_id}",

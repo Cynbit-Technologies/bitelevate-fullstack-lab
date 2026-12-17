@@ -11,12 +11,17 @@ from fastapi import (
     status,
 )
 
+from dataclasses import dataclass
+
 from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.models import User
 from app.core.security import decode_access_token
-from app.core.websockets import manager
+from app.core.websockets import (
+    manager,
+    PresenceUser,
+)
 
 from app.api.deps import (
     check_project_permission,
@@ -26,12 +31,17 @@ from app.api.deps import (
 
 router = APIRouter(tags=["WebSockets"])
 
+@dataclass(frozen=True)
+class WebSocketAuthContext:
+    user: PresenceUser
+    subprotocol: str | None
+
 
 def authenticate_websocket(
     websocket: WebSocket,
     project_id: str,
     db: Session = Depends(get_db),
-) -> str | None:
+) -> WebSocketAuthContext:
 
     try:
         # CORS middleware does not protect
@@ -134,7 +144,13 @@ def authenticate_websocket(
                 code=status.WS_1008_POLICY_VIOLATION
             ) from exc
 
-        return selected_subprotocol
+        return WebSocketAuthContext(
+                user=PresenceUser(
+                    id=str(user.id),
+                    name=user.name,
+                ),
+                subprotocol=selected_subprotocol,
+        )
 
     finally:
         # Do not hold a database session open
@@ -146,31 +162,23 @@ def authenticate_websocket(
 async def project_websocket(
     websocket: WebSocket,
     project_id: str,
-    subprotocol: str | None = Depends(
+    auth: WebSocketAuthContext = Depends(
         authenticate_websocket
     ),
 ):
 
-    await manager.connect(
-        websocket=websocket,
-        project_id=project_id,
-        subprotocol=subprotocol,
-    )
-
     try:
-        await manager.send_to_client(
-            websocket,
-            {
-                "type": "connection_established",
-                "project_id": project_id,
-            },
+        await manager.connect(
+            websocket=websocket,
+            project_id=project_id,
+            subprotocol=auth.subprotocol,
+            user=auth.user,
         )
 
         while True:
             message = await websocket.receive_text()
 
-            # Only allow heartbeat messages.
-            # Clients cannot broadcast arbitrary events.
+            # Clients can only send heartbeat messages.
             if message == "ping":
                 await manager.send_to_client(
                     websocket,
@@ -181,7 +189,7 @@ async def project_websocket(
         pass
 
     finally:
-        manager.disconnect(
+        await manager.disconnect_with_presence(
             websocket=websocket,
             project_id=project_id,
         )
