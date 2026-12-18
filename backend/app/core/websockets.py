@@ -37,7 +37,14 @@ class ConnectionManager:
             WebSocket, PresenceUser
         ] = {}
 
-        # Serialize connection lifecycle and presence updates.
+        # Track the task currently being edited
+        # by each WebSocket connection.
+        self._editing_tasks: dict[
+            WebSocket, str
+        ] = {}
+
+        # Serialize connection lifecycle, presence,
+        # and editing lock updates.
         self._presence_lock = asyncio.Lock()
 
     def get_active_users(
@@ -64,6 +71,43 @@ class ConnectionManager:
             )
         ]
 
+    def get_editing_locks(
+        self,
+        project_id: str,
+    ) -> list[dict[str, Any]]:
+        """Return all active editing locks in a project."""
+
+        locks: dict[
+            tuple[str, str], dict[str, Any]
+        ] = {}
+
+        for websocket in self.active_connections.get(
+            project_id,
+            set(),
+        ):
+            task_id = self._editing_tasks.get(
+                websocket
+            )
+
+            user = self._connection_users.get(
+                websocket
+            )
+
+            if task_id is None or user is None:
+                continue
+
+            # Deduplicate multiple tabs belonging
+            # to the same user editing the same task.
+            locks[(task_id, user.id)] = {
+                "task_id": task_id,
+                "user": user.to_dict(),
+            }
+
+        return [
+            locks[key]
+            for key in sorted(locks)
+        ]
+
     async def connect(
         self,
         websocket: WebSocket,
@@ -79,6 +123,10 @@ class ConnectionManager:
         async with self._presence_lock:
 
             previous_users = self.get_active_users(
+                project_id
+            )
+
+            previous_locks = self.get_editing_locks(
                 project_id
             )
 
@@ -123,8 +171,6 @@ class ConnectionManager:
                 for active_user in previous_users
             )
 
-            # Capture all currently registered users
-            # before broadcasting the join event.
             announced_users = self.get_active_users(
                 project_id
             )
@@ -142,6 +188,9 @@ class ConnectionManager:
             await self._publish_presence(
                 project_id,
                 announced_users,
+                previous_locks,
+                force_presence=True,
+                force_editing_sync=True,
             )
 
     def disconnect(
@@ -164,6 +213,10 @@ class ConnectionManager:
 
         self._send_locks.pop(websocket, None)
         self._connection_users.pop(websocket, None)
+
+        # Remove editing state associated with
+        # the disconnected WebSocket.
+        self._editing_tasks.pop(websocket, None)
 
         if not connections:
             self.active_connections.pop(
@@ -258,11 +311,21 @@ class ConnectionManager:
         self,
         project_id: str,
         previous_users: list[dict[str, str]],
+        previous_locks: list[dict[str, Any]],
+        *,
+        force_presence: bool = False,
+        force_editing_sync: bool = False,
     ) -> None:
+        """Publish presence and editing state until stable."""
 
         known_users = {
             user["id"]: user
             for user in previous_users
+        }
+
+        known_locks = {
+            (lock["task_id"], lock["user"]["id"]): lock
+            for lock in previous_locks
         }
 
         while True:
@@ -271,14 +334,26 @@ class ConnectionManager:
                 project_id
             )
 
+            locks = self.get_editing_locks(
+                project_id
+            )
+
             current_users = {
                 user["id"]: user
                 for user in users
             }
 
+            current_locks = {
+                (
+                    lock["task_id"],
+                    lock["user"]["id"],
+                ): lock
+                for lock in locks
+            }
+
             # Announce users whose final connection
             # has been removed.
-            for user_id in (
+            for user_id in sorted(
                 known_users.keys() - current_users.keys()
             ):
                 await self._broadcast(
@@ -290,24 +365,177 @@ class ConnectionManager:
                     },
                 )
 
-            known_users = current_users
+            # Announce editing locks that were released.
+            for key in sorted(
+                known_locks.keys() - current_locks.keys()
+            ):
+                lock = known_locks[key]
+
+                await self._broadcast(
+                    project_id,
+                    {
+                        "type": "TASK_EDIT_UNLOCKED",
+                        "project_id": project_id,
+                        "task_id": lock["task_id"],
+                        "user": lock["user"],
+                    },
+                )
+
+            # Announce newly acquired editing locks.
+            for key in sorted(
+                current_locks.keys() - known_locks.keys()
+            ):
+                lock = current_locks[key]
+
+                await self._broadcast(
+                    project_id,
+                    {
+                        "type": "TASK_EDIT_LOCKED",
+                        "project_id": project_id,
+                        "task_id": lock["task_id"],
+                        "user": lock["user"],
+                    },
+                )
 
             # Publish the authoritative presence list.
-            await self._broadcast(
-                project_id,
-                {
-                    "type": "PRESENCE_SYNC",
-                    "project_id": project_id,
-                    "users": users,
-                },
-            )
+            if (
+                force_presence
+                or known_users != current_users
+            ):
+                await self._broadcast(
+                    project_id,
+                    {
+                        "type": "PRESENCE_SYNC",
+                        "project_id": project_id,
+                        "users": users,
+                    },
+                )
 
-            # Broadcasting may itself discover
-            # another failed connection.
-            if users == self.get_active_users(
-                project_id
+            # Publish the authoritative editing lock list.
+            if (
+                force_editing_sync
+                or known_locks != current_locks
+            ):
+                await self._broadcast(
+                    project_id,
+                    {
+                        "type": "TASK_EDIT_LOCKS_SYNC",
+                        "project_id": project_id,
+                        "locks": locks,
+                    },
+                )
+
+            known_users = current_users
+            known_locks = current_locks
+
+            force_presence = False
+            force_editing_sync = False
+
+            # Broadcasting may itself discover another
+            # failed connection. Repeat until both
+            # presence and editing state are stable.
+            if (
+                users == self.get_active_users(project_id)
+                and locks == self.get_editing_locks(project_id)
             ):
                 break
+
+    async def start_editing(
+        self,
+        websocket: WebSocket,
+        project_id: str,
+        task_id: str,
+    ) -> None:
+        """Register a connection as editing a task."""
+
+        async with self._presence_lock:
+
+            if websocket not in self.active_connections.get(
+                project_id,
+                set(),
+            ):
+                return
+
+            user = self._connection_users.get(
+                websocket
+            )
+
+            if user is None:
+                return
+
+            # Ignore duplicate editing announcements.
+            if self._editing_tasks.get(websocket) == task_id:
+                return
+
+            previous_users = self.get_active_users(
+                project_id
+            )
+
+            previous_locks = self.get_editing_locks(
+                project_id
+            )
+
+            # A connection can edit one task at a time.
+            # Switching tasks releases its previous lock.
+            self._editing_tasks[websocket] = task_id
+
+            logger.info(
+                "User %s started editing task %s in project %s",
+                user.id,
+                task_id,
+                project_id,
+            )
+
+            await self._publish_presence(
+                project_id,
+                previous_users,
+                previous_locks,
+            )
+
+    async def stop_editing(
+        self,
+        websocket: WebSocket,
+        project_id: str,
+        task_id: str,
+    ) -> None:
+        """Release a connection's editing lock."""
+
+        async with self._presence_lock:
+
+            if websocket not in self.active_connections.get(
+                project_id,
+                set(),
+            ):
+                return
+
+            # Ignore stale or unrelated unlock requests.
+            if self._editing_tasks.get(websocket) != task_id:
+                return
+
+            previous_users = self.get_active_users(
+                project_id
+            )
+
+            previous_locks = self.get_editing_locks(
+                project_id
+            )
+
+            self._editing_tasks.pop(
+                websocket,
+                None,
+            )
+
+            logger.info(
+                "Editing stopped for task %s in project %s",
+                task_id,
+                project_id,
+            )
+
+            await self._publish_presence(
+                project_id,
+                previous_users,
+                previous_locks,
+            )
 
     async def broadcast_to_project(
         self,
@@ -321,17 +549,27 @@ class ConnectionManager:
                 project_id
             )
 
+            previous_locks = self.get_editing_locks(
+                project_id
+            )
+
             await self._broadcast(
                 project_id,
                 event,
             )
 
-            if previous_users != self.get_active_users(
-                project_id
+            # Detect both presence changes and editing
+            # lock changes caused by failed connections.
+            if (
+                previous_users
+                != self.get_active_users(project_id)
+                or previous_locks
+                != self.get_editing_locks(project_id)
             ):
                 await self._publish_presence(
                     project_id,
                     previous_users,
+                    previous_locks,
                 )
 
     async def disconnect_with_presence(
@@ -352,6 +590,10 @@ class ConnectionManager:
                 project_id
             )
 
+            previous_locks = self.get_editing_locks(
+                project_id
+            )
+
             self.disconnect(
                 websocket,
                 project_id,
@@ -360,6 +602,8 @@ class ConnectionManager:
             await self._publish_presence(
                 project_id,
                 previous_users,
+                previous_locks,
+                force_presence=True,
             )
 
 

@@ -7,6 +7,8 @@ import logging
 from datetime import datetime, timezone
 from typing import List, Optional
 
+from sqlalchemy.orm.exc import StaleDataError
+
 from app.services.audit_service import (
     get_task_snapshot,
     record_task_created,
@@ -488,6 +490,72 @@ def list_project_tasks(
     )
 
 
+
+# Fresh task snapshot for concurrent description editing
+@app.get("/api/v1/tasks/{task_id}/editing-context")
+def get_task_editing_context(
+    task_id: str,
+    response: Response,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    task = (
+        db.query(Task)
+        .options(selectinload(Task.subtasks))
+        .filter(
+            Task.id == task_id,
+            Task.deleted_at.is_(None),
+        )
+        .first()
+    )
+
+    if task is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Task not found",
+        )
+
+    check_project_permission(
+        db=db,
+        project_id=task.project_id,
+        user_id=current_user.id,
+        allowed_roles=READ_ROLES,
+    )
+
+    response.headers["Cache-Control"] = "no-store"
+
+    return {
+        "task": jsonable_encoder(
+            TaskResponse.model_validate(
+                task,
+                from_attributes=True,
+            )
+        ),
+        "current_user_id": current_user.id,
+    }
+
+
+def task_version_conflict(task: Task) -> HTTPException:
+    """Return the latest task state when an edit conflicts."""
+
+    return HTTPException(
+        status_code=409,
+        detail={
+            "code": "TASK_VERSION_CONFLICT",
+            "message": (
+                "This task was modified by another user. "
+                "Review the latest version before saving."
+            ),
+            "current_task": jsonable_encoder(
+                TaskResponse.model_validate(
+                    task,
+                    from_attributes=True,
+                )
+            ),
+        },
+    )
+
+
 # Update task with real-time WebSocket broadcasting
 @app.patch(
     "/api/v1/tasks/{task_id}",
@@ -523,6 +591,16 @@ async def update_task(
             user_id=current_user.id,
             allowed_roles=WRITE_ROLES,
         )
+
+        # Require the original client version for description edits.
+        if task_up.description is not None and task_up.version is None:
+            raise HTTPException(
+                status_code=422,
+                detail="Task version is required when editing a description.",
+            )
+
+        if task_up.version is not None and task_up.version != task.version:
+            raise task_version_conflict(task)
 
         # Capture values before modifying the task.
         previous_values = get_task_snapshot(task)
@@ -576,6 +654,34 @@ async def update_task(
 
             # Save the task and audit log atomically.
             db.commit()
+
+        except StaleDataError:
+            db.rollback()
+
+            latest_task = (
+                db.query(Task)
+                .filter(
+                    Task.id == task_id,
+                    Task.deleted_at.is_(None),
+                )
+                .populate_existing()
+                .first()
+            )
+
+            if latest_task is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Task not found",
+                )
+
+            check_project_permission(
+                db=db,
+                project_id=latest_task.project_id,
+                user_id=current_user.id,
+                allowed_roles=WRITE_ROLES,
+            )
+
+            raise task_version_conflict(latest_task)
 
         except Exception:
             db.rollback()

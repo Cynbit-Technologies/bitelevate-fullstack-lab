@@ -71,13 +71,19 @@ class TaskUpdate(BaseModel):
     status: Optional[TaskStatus] = None
     priority: Optional[str] = None
 
+    # Version of the task when the client started editing.
+    version: Optional[int] = Field(
+        default=None,
+        ge=1,
+        strict=True,
+    )
+
     @field_validator("status", mode="before")
     @classmethod
     def normalize_status(cls, value):
         if isinstance(value, str):
             return value.upper()
         return value
-
 
 # Subtask creation schema
 class SubtaskCreate(BaseModel):
@@ -118,6 +124,9 @@ class TaskResponse(BaseModel):
     created_at: datetime
     updated_at: datetime
     priority: str
+
+    # Current database version
+    version: int
 
     subtasks: List[SubtaskResponse] = Field(
         default_factory=list

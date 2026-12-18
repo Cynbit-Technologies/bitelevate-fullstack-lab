@@ -21,6 +21,14 @@ import {
   type PresenceUser,
 } from "@/types/presence";
 
+import {
+  isTaskEditLocksSyncEvent,
+  isTaskEditLockedEvent,
+  isTaskEditUnlockedEvent,
+  isTaskEditErrorEvent,
+  type TaskEditingLock,
+} from "@/types/task";
+
 interface Project {
   id: string;
   name: string;
@@ -28,6 +36,9 @@ interface Project {
 
 interface ProjectConnectionProps {
   projectId: string;
+
+  editingTaskId: string | null;
+
   onMessage?: ProjectWebSocketMessageHandler;
 
   onStatusChange: (
@@ -40,14 +51,21 @@ interface ProjectConnectionProps {
     users: PresenceUser[]
   ) => void;
 
+  onEditingLocksChange?: (
+    projectId: string,
+    locks: TaskEditingLock[]
+  ) => void;
+
   onRemove: (projectId: string) => void;
 }
 
 function ProjectConnection({
   projectId,
+  editingTaskId,
   onMessage,
   onStatusChange,
   onPresenceChange,
+  onEditingLocksChange,
   onRemove,
 }: ProjectConnectionProps) {
 
@@ -67,6 +85,40 @@ function ProjectConnection({
           return;
         }
 
+        // Handle authoritative editing lock snapshots.
+        if (isTaskEditLocksSyncEvent(message)) {
+          if (message.project_id === projectId) {
+            onEditingLocksChange?.(
+              projectId,
+              message.locks
+            );
+          }
+
+          return;
+        }
+
+        // Individual lock events are followed by
+        // an authoritative TASK_EDIT_LOCKS_SYNC.
+        if (
+          isTaskEditLockedEvent(message) ||
+          isTaskEditUnlockedEvent(message)
+        ) {
+          if (message.project_id === projectId) {
+            onMessage?.(message);
+          }
+
+          return;
+        }
+
+        // Forward editing errors to the dashboard.
+        if (isTaskEditErrorEvent(message)) {
+          if (message.project_id === projectId) {
+            onMessage?.(message);
+          }
+
+          return;
+        }
+
         // Preserve existing TASK_MOVED handling.
         onMessage?.(message);
       },
@@ -74,26 +126,35 @@ function ProjectConnection({
         projectId,
         onMessage,
         onPresenceChange,
+        onEditingLocksChange,
       ]
     );
 
   const { status } = useProjectWebSocket(
     projectId,
-    handleMessage
+    handleMessage,
+    editingTaskId
   );
 
   useEffect(() => {
     onStatusChange(projectId, status);
 
-    // Remove stale users when the connection is lost.
+    // Remove stale users and editing locks
+    // when the connection is lost.
     if (status !== "connected") {
       onPresenceChange(projectId, []);
+
+      onEditingLocksChange?.(
+        projectId,
+        []
+      );
     }
   }, [
     projectId,
     status,
     onStatusChange,
     onPresenceChange,
+    onEditingLocksChange,
   ]);
 
   useEffect(() => {
@@ -107,12 +168,25 @@ function ProjectConnection({
 
 interface ProjectWebSocketConnectionsProps {
   projects: Project[];
+
   onMessage?: ProjectWebSocketMessageHandler;
+
+  editingTask?: {
+    project_id: string;
+    task_id: string;
+  } | null;
+
+  onEditingLocksChange?: (
+    projectId: string,
+    locks: TaskEditingLock[]
+  ) => void;
 }
 
 export default function ProjectWebSocketConnections({
   projects,
   onMessage,
+  editingTask = null,
+  onEditingLocksChange,
 }: ProjectWebSocketConnectionsProps) {
 
   const [statuses, setStatuses] = useState<
@@ -172,8 +246,14 @@ export default function ProjectWebSocketConnections({
 
         return next;
       });
+
+      // Clear editing locks for the removed project.
+      onEditingLocksChange?.(
+        projectId,
+        []
+      );
     },
-    []
+    [onEditingLocksChange]
   );
 
   // Combine users across connected project rooms.
@@ -236,9 +316,15 @@ export default function ProjectWebSocketConnections({
         <ProjectConnection
           key={project.id}
           projectId={project.id}
+          editingTaskId={
+            editingTask?.project_id === project.id
+              ? editingTask.task_id
+              : null
+          }
           onMessage={onMessage}
           onStatusChange={handleStatusChange}
           onPresenceChange={handlePresenceChange}
+          onEditingLocksChange={onEditingLocksChange}
           onRemove={handleRemove}
         />
       ))}

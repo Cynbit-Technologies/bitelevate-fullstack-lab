@@ -26,6 +26,8 @@ import ActivityFeedDrawer from '@/components/ActivityFeedDrawer';
 import type {
   Task,
   TaskMovedEvent,
+  TaskEditingLock,
+  TaskEditingLocksByProject,
 } from '@/types/task';
 
 import {
@@ -72,6 +74,31 @@ interface DeleteToast {
 
 export default function FullstackDashboard() {
   const [tasks, setTasks] = useState<Task[]>([]);
+
+  // Shared editing state; KanbanBoard will consume this in the next step.
+  const [editingTask, setEditingTask] = useState<{
+    project_id: string;
+    task_id: string;
+  } | null>(null);
+
+const [editingLocksByProject, setEditingLocksByProject] =
+  useState<TaskEditingLocksByProject>({});
+
+  const handleEditingLocksChange = useCallback(
+    (projectId: string, locks: TaskEditingLock[]) => {
+      setEditingLocksByProject((previous) => {
+        if (locks.length === 0) {
+          if (!(projectId in previous)) return previous;
+          const next = { ...previous };
+          delete next[projectId];
+          return next;
+        }
+
+        return { ...previous, [projectId]: locks };
+      });
+    },
+    []
+  );
 
   const latestTaskMovements = useRef(new Map<string, TaskMovedEvent>());
 
@@ -241,6 +268,28 @@ export default function FullstackDashboard() {
       ) &&
       !deletingProjectIds.has(project.id)
   );
+
+  // Stop announcing editing if the task disappears or write access is lost.
+  useEffect(() => {
+    if (!editingTask) return;
+
+    const project = projects.find(
+      (item) => item.id === editingTask.project_id
+    );
+
+    const canWrite = project && (
+      project.role === 'ADMIN' ||
+      project.role === 'PROJECT_MANAGER' ||
+      project.role === 'MEMBER'
+    );
+
+    if (!canWrite || !tasks.some(
+      (task) => task.id === editingTask.task_id &&
+        task.project_id === editingTask.project_id
+    )) {
+      setEditingTask(null);
+    }
+  }, [editingTask, projects, tasks]);
 
   const hasSelectedProject = writableProjects.some(
     (project) => project.id === selectedProjectId
@@ -965,6 +1014,8 @@ export default function FullstackDashboard() {
               <ProjectWebSocketConnections
                 projects={projects}
                 onMessage={handleWebSocketMessage}
+                editingTask={editingTask}
+                onEditingLocksChange={handleEditingLocksChange}
               />
 
             </div>
@@ -1264,6 +1315,8 @@ export default function FullstackDashboard() {
       onDeleteTask={deleteTask}
       onActivityChange={refreshActivity}
       latestTaskMovements={latestTaskMovements}
+      editingLocksByProject={editingLocksByProject}
+      onEditingTaskChange={setEditingTask}
       />
 
         {/* Paginated project task lists */}

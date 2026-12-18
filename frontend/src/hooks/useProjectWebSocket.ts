@@ -1,7 +1,7 @@
-
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { TaskEditingClientEvent } from '@/types/task';
 import { apiFetch } from '@/lib/api';
 
 export type WebSocketStatus =
@@ -33,13 +33,36 @@ const WS_URL =
 
 export function useProjectWebSocket(
   projectId: string | null,
-  onMessage?: ProjectWebSocketMessageHandler
+  onMessage?: ProjectWebSocketMessageHandler,
+  editingTaskId: string | null = null
 ) {
   const [status, setStatus] =
     useState<WebSocketStatus>('disconnected');
 
   const [lastMessage, setLastMessage] =
     useState<ProjectWebSocketMessage | null>(null);
+
+  const desiredEditingRef = useRef({ projectId, taskId: editingTaskId });
+  const transportRef = useRef<{
+    projectId: string;
+    send: (message: TaskEditingClientEvent) => boolean;
+    syncEditing: () => void;
+  } | null>(null);
+
+  const sendMessage = useCallback((message: TaskEditingClientEvent) => {
+    const transport = transportRef.current;
+    return transport && transport.projectId === projectId
+      ? transport.send(message)
+      : false;
+  }, [projectId]);
+
+  useEffect(() => {
+    desiredEditingRef.current = { projectId, taskId: editingTaskId };
+    const transport = transportRef.current;
+    if (transport?.projectId === projectId) {
+      transport.syncEditing();
+    }
+  }, [projectId, editingTaskId]);
 
   // Keep the latest callback without reconnecting
   // whenever the parent component re-renders.
@@ -60,6 +83,8 @@ export function useProjectWebSocket(
     const activeProjectId = projectId;
 
     let socket: WebSocket | null = null;
+    let confirmed = false;
+    let announcedTaskId: string | null = null;
     let disposed = false;
     let connecting = false;
     let blocked = false;
@@ -71,6 +96,38 @@ export function useProjectWebSocket(
     let heartbeatTimer: number | undefined;
     let pongTimer: number | undefined;
     let connectionTimer: number | undefined;
+
+    function send(message: TaskEditingClientEvent): boolean {
+      if (disposed || !confirmed || !socket || socket.readyState !== WebSocket.OPEN) {
+        return false;
+      }
+      try {
+        socket.send(JSON.stringify(message));
+        return true;
+      } catch {
+        restartConnection();
+        return false;
+      }
+    }
+
+    function syncEditing() {
+      if (!confirmed || disposed) return;
+      const desired = desiredEditingRef.current;
+      const nextTaskId = desired.projectId === activeProjectId
+        ? desired.taskId : null;
+      if (announcedTaskId === nextTaskId) return;
+
+      if (announcedTaskId) {
+        if (!send({ type: 'USER_STOPPED_EDITING_TASK', task_id: announcedTaskId })) return;
+        announcedTaskId = null;
+      }
+      if (nextTaskId && send({ type: 'USER_EDITING_TASK', task_id: nextTaskId })) {
+        announcedTaskId = nextTaskId;
+      }
+    }
+
+    const transport = { projectId: activeProjectId, send, syncEditing };
+    transportRef.current = transport;
 
     function clearConnectionTimers() {
       window.clearInterval(heartbeatTimer);
@@ -92,6 +149,8 @@ export function useProjectWebSocket(
 
       const currentSocket = socket;
       socket = null;
+      confirmed = false;
+      announcedTaskId = null;
 
       if (!currentSocket) return;
 
@@ -311,8 +370,10 @@ export function useProjectWebSocket(
 
             reconnectAttempts = 0;
 
+            confirmed = true;
             setStatus('connected');
             startHeartbeat(currentSocket);
+            syncEditing();
 
             return;
           }
@@ -438,6 +499,9 @@ export function useProjectWebSocket(
 
     return () => {
       disposed = true;
+      if (transportRef.current === transport) {
+        transportRef.current = null;
+      }
 
       authController?.abort();
 
@@ -461,5 +525,6 @@ export function useProjectWebSocket(
     status,
     isConnected: status === 'connected',
     lastMessage,
+    sendMessage,
   };
 }

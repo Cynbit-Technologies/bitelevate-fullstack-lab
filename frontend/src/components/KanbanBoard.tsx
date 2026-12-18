@@ -5,7 +5,7 @@ import { apiFetch } from '@/lib/api';
 import { useEffect, useRef, useState } from 'react';
 import type { Dispatch, DragEvent, SetStateAction } from 'react';
 
-import type { Subtask, Task, TaskStatus, TaskMovedEvent } from '@/types/task';
+import type { Subtask, Task, TaskStatus, TaskMovedEvent ,TaskEditingLocksByProject} from '@/types/task';
 
 import TaskCard from './TaskCard';
 import TaskModal from './TaskModal';
@@ -24,7 +24,12 @@ interface KanbanBoardProps {
   setTasks: Dispatch<SetStateAction<Task[]>>;
   onDeleteTask: (task: Task) => Promise<void>;
   onActivityChange?: () => void;
+  editingLocksByProject?: TaskEditingLocksByProject;
   latestTaskMovements: { current: Map<string, TaskMovedEvent> };
+  onEditingTaskChange?: (task: {
+    project_id: string;
+    task_id: string;
+  } | null) => void;
 }
 
 const columns: {
@@ -56,6 +61,8 @@ export default function KanbanBoard({
   onDeleteTask,
   onActivityChange,
   latestTaskMovements,
+  onEditingTaskChange,
+  editingLocksByProject = {},
 }: KanbanBoardProps) {
   const [draggedTaskId, setDraggedTaskId] =
     useState<string | null>(null);
@@ -146,6 +153,31 @@ export default function KanbanBoard({
       project?.role === 'MEMBER'
     );
   }
+
+  // Announce only writable tasks, and only when the selected
+  // task or its write permission changes (not on every task update).
+  const editingTaskId = selectedTask && canEditTask(selectedTask)
+    ? selectedTask.id
+    : null;
+  const editingProjectId = editingTaskId
+    ? selectedTask?.project_id ?? null
+    : null;
+
+  useEffect(() => {
+    if (!onEditingTaskChange) return;
+
+    if (!editingTaskId || !editingProjectId) {
+      onEditingTaskChange(null);
+      return;
+    }
+
+    onEditingTaskChange({
+      project_id: editingProjectId,
+      task_id: editingTaskId,
+    });
+
+    return () => onEditingTaskChange(null);
+  }, [editingTaskId, editingProjectId, onEditingTaskChange]);
 
   // Update task priority and automatically generate
   // an audit log through the backend PATCH endpoint.
@@ -553,15 +585,40 @@ export default function KanbanBoard({
         })}
       </div>
 
-      {/* Existing subtask checklist modal */}
-      {selectedTask && (
-        <TaskModal
-          key={selectedTask.id}
-          task={selectedTask}
-          onClose={() => setSelectedTaskId(null)}
-          onSubtaskUpdated={handleSubtaskUpdated}
-        />
-      )}
+  {/* Task description and checklist modal */}
+{selectedTask && (
+  <TaskModal
+    key={selectedTask.id}
+    task={selectedTask}
+    canEdit={canEditTask(selectedTask)}
+    editingLocks={
+      (editingLocksByProject[selectedTask.project_id] ?? [])
+        .filter((lock) => lock.task_id === selectedTask.id)
+    }
+    onClose={() => setSelectedTaskId(null)}
+    onSubtaskUpdated={handleSubtaskUpdated}
+    onTaskUpdated={(updatedTask) => {
+      setTasks((previous) =>
+        previous.map((item) => {
+          if (
+            item.id !== updatedTask.id ||
+            item.version > updatedTask.version
+          ) {
+            return item;
+          }
+
+          return {
+            ...item,
+            description: updatedTask.description,
+            version: updatedTask.version,
+          };
+        })
+      );
+
+      onActivityChange?.();
+    }}
+  />
+)}
     </>
   );
 }

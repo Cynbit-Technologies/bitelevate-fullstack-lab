@@ -134,11 +134,12 @@ def test_task_update_audit_log(client):
     task = create_task(client, project["id"])
 
     response = client.patch(
-        f"/api/v1/tasks/{task['id']}",
-        json={
-            "title": "Updated Audit Task",
-            "description": "Updated description",
-        },
+    f"/api/v1/tasks/{task['id']}",
+    json={
+        "title": "Updated Audit Task",
+        "description": "Updated description",
+        "version": task["version"],
+    },
     )
 
     assert response.status_code == 200
