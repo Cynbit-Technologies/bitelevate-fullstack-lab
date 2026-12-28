@@ -10,6 +10,25 @@ from app.main import app
 from app.database import get_db
 from app.models import Base
 
+from unittest.mock import Mock
+
+
+@pytest.fixture(autouse=True)
+def mock_welcome_notification(monkeypatch):
+    """
+    Prevent regular API tests from publishing
+    real Celery tasks to Redis.
+    """
+
+    mock_delay = Mock()
+
+    monkeypatch.setattr(
+        "app.api.v1.endpoints.auth."
+        "send_welcome_notification.delay",
+        mock_delay,
+    )
+
+    return mock_delay
 
 @pytest.fixture
 def regression_db():

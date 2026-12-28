@@ -10,6 +10,14 @@ from fastapi import (
     status,
 )
 
+import logging
+
+from kombu.exceptions import OperationalError
+from redis.exceptions import RedisError
+
+from app.core.worker import send_welcome_notification
+
+
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -34,6 +42,7 @@ from app.core.security import (
     REFRESH_TOKEN_EXPIRE_DAYS,
 )
 
+logger = logging.getLogger(__name__)
 
 router = APIRouter(
     prefix="/api/v1/auth",
@@ -164,6 +173,17 @@ def register_user(
         raise
 
     db.refresh(user)
+
+    # Queue the welcome notification only after
+    # the user has been successfully committed.
+    try:
+        send_welcome_notification.delay(user.id)
+
+    except (OperationalError, RedisError):
+        logger.exception(
+            "Failed to enqueue welcome notification for user_id=%s",
+            user.id,
+        )
 
     return user
 
