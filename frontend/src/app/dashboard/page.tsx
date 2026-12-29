@@ -112,6 +112,17 @@ export default function FullstackDashboard() {
 function DashboardContent() {
   const searchParams = useSearchParams();
   const searchQuery = searchParams?.toString() ?? '';
+  const deepLinkProjectId = searchParams?.get('project_id') ?? '';
+  const deepLinkTaskId = searchParams?.get('task_id') ?? '';
+
+  const closeDeepLink = useCallback(() => {
+    const params = new URLSearchParams(window.location.search);
+    params.delete('project_id');
+    params.delete('task_id');
+    const query = params.toString();
+    window.history.replaceState(null, '', window.location.pathname +
+      (query ? '?' + query : '') + window.location.hash);
+  }, []);
 
   // The URL is the source of truth for filtering.
   const filters = useMemo(
@@ -621,13 +632,15 @@ function DashboardContent() {
       project.role === 'MEMBER'
     );
 
-    if (!canWrite || !visibleTasks.some(
+    const isLinkedTask = editingTask.task_id === deepLinkTaskId &&
+      editingTask.project_id === deepLinkProjectId;
+    if (!canWrite || (!isLinkedTask && !visibleTasks.some(
       (task) => task.id === editingTask.task_id &&
         task.project_id === editingTask.project_id
-    )) {
+    ))) {
       setEditingTask(null);
     }
-  }, [editingTask, projects, visibleTasks]);
+  }, [editingTask, projects, visibleTasks, deepLinkTaskId, deepLinkProjectId]);
 
   const hasSelectedProject = writableProjects.some(
     (project) => project.id === selectedProjectId
@@ -1895,6 +1908,9 @@ function DashboardContent() {
           onEditingTaskChange={setEditingTask}
           assignees={filterOptions.assignees}
           filtersActive={filtersActive}
+          deepLinkProjectId={deepLinkProjectId}
+          deepLinkTaskId={deepLinkTaskId}
+          onCloseDeepLink={closeDeepLink}
         />
 
         {/* Normal cursor pagination resumes when search is cleared. */}

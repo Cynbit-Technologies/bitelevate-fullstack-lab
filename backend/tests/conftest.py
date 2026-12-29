@@ -116,3 +116,18 @@ def authenticated_client(
         )
 
         yield client
+
+@pytest.fixture(autouse=True)
+def mock_assignment_notification(monkeypatch):
+    """Prevent tests from publishing real email jobs."""
+
+    monkeypatch.setenv("EMAIL_ENABLED", "false")
+
+    mock_delay = Mock()
+
+    monkeypatch.setattr(
+        "app.main.dispatch_task_assignment_email.delay",
+        mock_delay,
+    )
+
+    return mock_delay

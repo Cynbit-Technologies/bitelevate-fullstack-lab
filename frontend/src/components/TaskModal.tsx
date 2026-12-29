@@ -18,11 +18,13 @@ import type {
   Subtask,
   TaskEditingLock,
   TaskEditConflict,
+  FilterAssignee,
 } from '@/types/task';
 
 import {
   isTask,
   isTaskVersionConflictResponse,
+  isTaskFilterOptions,
 } from '@/types/task';
 
 interface TaskModalProps {
@@ -55,6 +57,7 @@ export default function TaskModal({
   const [baseSnapshot, setBaseSnapshot] = useState(() => ({
     description: task.description ?? '',
     version: task.version,
+    assigneeId: task.assignee_id,
   }));
 
   const [description, setDescription] = useState(
@@ -90,8 +93,20 @@ export default function TaskModal({
   const [snapshotRetry, setSnapshotRetry] =
     useState(0);
 
+  const [members, setMembers] = useState<FilterAssignee[]>([]);
+  const [membersLoading, setMembersLoading] = useState(true);
+  const [membersError, setMembersError] = useState<string | null>(null);
+  const [membersRetry, setMembersRetry] = useState(0);
+  const [assigneeDraft, setAssigneeDraft] = useState<string | null>(null);
+  const [isSavingAssignment, setIsSavingAssignment] = useState(false);
+  const [assignmentError, setAssignmentError] = useState<string | null>(null);
+  const [assignmentSuccess, setAssignmentSuccess] = useState<string | null>(null);
+
+  const selectedAssignee = assigneeDraft ?? baseSnapshot.assigneeId ?? '';
+  const isAssignmentDirty = selectedAssignee !== (baseSnapshot.assigneeId ?? '');
+
   const busy =
-    isSaving || isSavingDescription || isLoadingSnapshot;
+    isSaving || isSavingDescription || isSavingAssignment || isLoadingSnapshot;
 
   const isDirty =
     description !== baseSnapshot.description;
@@ -155,9 +170,11 @@ export default function TaskModal({
         setBaseSnapshot({
           description: freshDescription,
           version: data.task.version,
+          assigneeId: data.task.assignee_id,
         });
 
         setDescription(freshDescription);
+        setAssigneeDraft(null);
         setCurrentUserId(data.current_user_id);
 
       } catch (err) {
@@ -183,13 +200,47 @@ export default function TaskModal({
     };
   }, [task.id, snapshotRetry]);
 
+  // Fetch only members of this task's project, not the global filter list.
+  useEffect(() => {
+    const controller = new AbortController();
+    let disposed = false;
+    setMembersLoading(true);
+    setMembersError(null);
+
+    async function loadMembers() {
+      try {
+        const query = new URLSearchParams({ project_id: task.project_id });
+        const response = await apiFetch(
+          `/api/v1/tasks/filter-options?${query}`,
+          { signal: controller.signal }
+        );
+        if (!response.ok) throw new Error('Failed to load project members');
+        const data: unknown = await response.json();
+        if (!isTaskFilterOptions(data)) throw new Error('Invalid project members');
+        if (!disposed) setMembers(data.assignees);
+      } catch (error) {
+        if (!disposed && !controller.signal.aborted) {
+          setMembersError('Could not load project members.');
+        }
+      } finally {
+        if (!disposed) setMembersLoading(false);
+      }
+    }
+
+    void loadMembers();
+    return () => {
+      disposed = true;
+      controller.abort();
+    };
+  }, [task.project_id, membersRetry]);
+
   function requestClose() {
     if (savingRef.current) return;
 
     if (
-      (isDirty || conflict) &&
+      (isDirty || isAssignmentDirty || conflict) &&
       !window.confirm(
-        'Discard your unsaved description changes?'
+        'Discard your unsaved task changes?'
       )
     ) {
       return;
@@ -213,9 +264,9 @@ export default function TaskModal({
       if (savingRef.current) return;
 
       if (
-        (isDirty || conflict) &&
+        (isDirty || isAssignmentDirty || conflict) &&
         !window.confirm(
-          'Discard your unsaved description changes?'
+          'Discard your unsaved task changes?'
         )
       ) {
         return;
@@ -235,7 +286,7 @@ export default function TaskModal({
         handleKeyDown
       );
     };
-  }, [onClose, isDirty, conflict]);
+  }, [onClose, isDirty, isAssignmentDirty, conflict]);
 
   // Apply a successfully saved or accepted server version.
   function applyServerTask(serverTask: Task) {
@@ -245,6 +296,7 @@ export default function TaskModal({
     setBaseSnapshot({
       description: serverDescription,
       version: serverTask.version,
+      assigneeId: serverTask.assignee_id,
     });
 
     setDescription(serverDescription);
@@ -254,6 +306,78 @@ export default function TaskModal({
     setDescriptionError(null);
 
     onTaskUpdated(serverTask);
+  }
+
+  async function saveAssignment() {
+    if (
+      !canEdit || savingRef.current || busy || membersLoading ||
+      membersError || snapshotError || conflict || isDirty || !isAssignmentDirty
+    ) return;
+
+    if (selectedAssignee && !members.some((member) => member.id === selectedAssignee)) {
+      setAssignmentError('Choose a member of this project.');
+      return;
+    }
+
+    savingRef.current = true;
+    setIsSavingAssignment(true);
+    setAssignmentError(null);
+    setAssignmentSuccess(null);
+
+    try {
+      const response = await apiFetch(
+        `/api/v1/tasks/${encodeURIComponent(task.id)}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            assignee_id: selectedAssignee || null,
+            version: baseSnapshot.version,
+          }),
+        }
+      );
+
+      if (response.status === 409) {
+        const data: unknown = await response.json();
+        if (!isTaskVersionConflictResponse(data) ||
+            data.detail.current_task.id !== task.id ||
+            data.detail.current_task.project_id !== task.project_id) {
+          throw new Error('Invalid conflict response');
+        }
+        // No unsaved description is allowed during assignment.
+        // Rebase on the latest task and let the user choose again.
+        applyServerTask(data.detail.current_task);
+        setAssigneeDraft(null);
+        setAssignmentError('This task changed. Review the latest assignment and try again.');
+        return;
+      }
+
+      if (response.status === 403 || response.status === 404) {
+        setAssignmentError('This task is unavailable or you no longer have permission to edit it.');
+        return;
+      }
+      if (response.status === 400) {
+        setAssignmentError('The selected user may no longer be a project member. Please choose again.');
+        setMembersRetry((value) => value + 1);
+        return;
+      }
+      if (!response.ok) throw new Error(`Assignment update failed: ${response.status}`);
+
+      const data: unknown = await response.json();
+      if (!isTask(data) || data.id !== task.id || data.project_id !== task.project_id) {
+        throw new Error('Invalid updated task');
+      }
+
+      applyServerTask(data);
+      setAssigneeDraft(null);
+      setAssignmentSuccess(data.assignee_id ? 'Assignment saved.' : 'Task unassigned.');
+    } catch (error) {
+      console.error('Could not update task assignment:', error);
+      setAssignmentError('Could not save assignment. Please try again.');
+    } finally {
+      savingRef.current = false;
+      setIsSavingAssignment(false);
+    }
   }
 
   // Save using the version associated with the draft.
@@ -542,7 +666,7 @@ export default function TaskModal({
             type="button"
             aria-label="Close task modal"
             onClick={requestClose}
-            disabled={isSaving || isSavingDescription}
+            disabled={isSaving || isSavingDescription || isSavingAssignment}
             className="text-slate-400 hover:text-white disabled:opacity-50"
           >
             <X className="w-5 h-5" />
@@ -579,6 +703,63 @@ export default function TaskModal({
             </div>
           </div>
         )}
+
+        {/* Assignment editor */}
+        <section className="mt-5 space-y-2">
+          <label htmlFor="task-assignee" className="text-sm font-semibold text-white">
+            Assignee
+          </label>
+
+          {membersLoading && (
+            <p role="status" className="text-xs text-slate-400">Loading project members...</p>
+          )}
+          {membersError && (
+            <p role="alert" className="text-xs text-red-400">
+              {membersError}{' '}
+              <button type="button" className="underline" onClick={() => setMembersRetry((value) => value + 1)}>
+                Retry
+              </button>
+            </p>
+          )}
+
+          <div className="flex gap-2">
+            <select
+              id="task-assignee"
+              value={selectedAssignee}
+              disabled={!canEdit || busy || membersLoading || Boolean(membersError || snapshotError || conflict) || isDirty}
+              onChange={(event) => {
+                setAssigneeDraft(event.target.value);
+                setAssignmentSuccess(null);
+                setAssignmentError(null);
+              }}
+              className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white disabled:opacity-60"
+            >
+              <option value="">Unassigned</option>
+              {selectedAssignee && !members.some((member) => member.id === selectedAssignee) && (
+                <option value={selectedAssignee} disabled>Assigned user (not in member list)</option>
+              )}
+              {members.map((member) => (
+                <option key={member.id} value={member.id}>{member.name}</option>
+              ))}
+            </select>
+            {canEdit && (
+              <button
+                type="button"
+                onClick={() => void saveAssignment()}
+                disabled={busy || membersLoading || Boolean(membersError || snapshotError || conflict) || isDirty || !isAssignmentDirty ||
+                  Boolean(selectedAssignee && !members.some((member) => member.id === selectedAssignee))}
+                className="rounded-lg bg-purple-600 px-3 py-2 text-sm font-semibold text-white hover:bg-purple-500 disabled:opacity-50"
+              >
+                {isSavingAssignment ? 'Saving...' : 'Save'}
+              </button>
+            )}
+          </div>
+          {canEdit && isDirty && (
+            <p className="text-xs text-amber-400">Save or reset the description before changing the assignee.</p>
+          )}
+          {assignmentError && <p role="alert" className="text-xs text-red-400">{assignmentError}</p>}
+          {assignmentSuccess && <p role="status" className="text-xs text-emerald-400">{assignmentSuccess}</p>}
+        </section>
 
         {/* Description editor */}
         <section className="mt-5 space-y-3">
@@ -1010,7 +1191,7 @@ export default function TaskModal({
           <button
             type="button"
             onClick={requestClose}
-            disabled={isSaving || isSavingDescription}
+            disabled={isSaving || isSavingDescription || isSavingAssignment}
             className="rounded-lg bg-slate-800 px-4 py-2 text-sm text-white hover:bg-slate-700 disabled:opacity-50"
           >
             Close

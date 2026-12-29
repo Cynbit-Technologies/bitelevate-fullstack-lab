@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { dashboardLoginPath } from '@/lib/dashboardRedirect';
 
 export function middleware(request: NextRequest) {
   const accessToken =
@@ -9,7 +10,7 @@ export function middleware(request: NextRequest) {
 
   if (!accessToken && !refreshToken) {
     return NextResponse.redirect(
-      new URL('/login', request.url)
+      new URL(dashboardLoginPath(request.nextUrl.pathname + request.nextUrl.search), request.url)
     );
   }
 

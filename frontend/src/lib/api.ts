@@ -1,3 +1,5 @@
+import { dashboardLoginPath } from '@/lib/dashboardRedirect';
+
 
 let refreshPromise: Promise<boolean> | null = null;
 
@@ -65,7 +67,13 @@ export async function apiFetch(
   const refreshed = await refreshSession();
 
   if (!refreshed) {
-    window.location.replace('/login');
+    window.location.replace(
+      dashboardLoginPath(
+        window.location.pathname +
+        window.location.search +
+        window.location.hash
+      )
+    );
     throw new Error('Session expired');
   }
 
@@ -82,7 +90,13 @@ export async function apiFetch(
   );
 
   if (response.status === 401) {
-    window.location.replace('/login');
+    window.location.replace(
+      dashboardLoginPath(
+        window.location.pathname +
+        window.location.search +
+        window.location.hash
+      )
+    );
     throw new Error('Authentication failed');
   }
 

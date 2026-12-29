@@ -3,6 +3,15 @@ import os
 
 from celery import Celery
 
+import smtplib
+
+from app.database import SessionLocal
+from app.models import Task, User, ProjectMember
+
+from app.services.email_service import (
+    send_task_assignment_email,
+)
+
 # Load environment variables before configuring Celery.
 from app.core import config
 
@@ -93,3 +102,89 @@ def send_welcome_notification(user_id: str) -> dict:
         "status": "success",
         "message": "Welcome notification processed",
     }
+
+
+@celery_app.task(
+    bind=True,
+    name="app.core.worker.dispatch_task_assignment_email",
+    max_retries=3,
+    retry_backoff=True,
+    retry_backoff_max=60,
+    retry_jitter=True,
+    autoretry_for=(
+        smtplib.SMTPServerDisconnected,
+        TimeoutError,
+        ConnectionError,
+    ),
+    ignore_result=True,
+)
+def dispatch_task_assignment_email(
+    self,
+    task_id: str,
+    assignee_id: str,
+    assigner_id: str,
+) -> dict:
+    """Send a task assignment email in a background worker."""
+
+    with SessionLocal() as db:
+
+        task = db.get(Task, task_id)
+        assignee = db.get(User, assignee_id)
+        assigner = db.get(User, assigner_id)
+
+        if not task or not assignee or not assigner:
+            logger.warning(
+                "Skipping assignment email: missing records, task_id=%s",
+                task_id,
+            )
+
+            return {"status": "skipped"}
+
+        if task.deleted_at is not None:
+            return {"status": "skipped"}
+
+        # Avoid sending outdated assignment notifications.
+        if task.assignee_id != assignee_id:
+            logger.info(
+                "Skipping outdated assignment email: task_id=%s",
+                task_id,
+            )
+
+            return {"status": "skipped"}
+
+        membership = (
+            db.query(ProjectMember)
+            .filter(
+                ProjectMember.project_id == task.project_id,
+                ProjectMember.user_id == assignee_id,
+            )
+            .first()
+        )
+
+        if membership is None:
+            return {"status": "skipped"}
+
+        try:
+            sent = send_task_assignment_email(
+                task,
+                assignee,
+                assigner,
+            )
+
+        except smtplib.SMTPResponseException as exc:
+            # Retry temporary SMTP failures, not permanent ones.
+            if 400 <= exc.smtp_code < 500:
+                raise self.retry(
+                    exc=exc,
+                    countdown=min(
+                        60,
+                        2 ** self.request.retries,
+                    ),
+                )
+
+            raise
+
+        return {
+            "task_id": task_id,
+            "status": "sent" if sent else "disabled",
+        }

@@ -2,6 +2,7 @@
 
 import { useState, useRef } from 'react';
 import type { FormEvent } from 'react';
+import { dashboardReturnPath } from '@/lib/dashboardRedirect';
 
 import {
   Kanban,
@@ -72,7 +73,8 @@ export default function LoginPage() {
         return;
       }
 
-      window.location.replace('/dashboard');
+      const next = new URLSearchParams(window.location.search).get('next');
+      window.location.replace(dashboardReturnPath(next));
 
     } catch (error) {
       console.error('Login failed:', error);

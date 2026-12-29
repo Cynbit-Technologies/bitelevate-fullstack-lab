@@ -1,6 +1,7 @@
 'use client';
 
 import { apiFetch } from '@/lib/api';
+import { isTask } from '@/types/task';
 
 import {
   useEffect,
@@ -68,6 +69,9 @@ interface KanbanBoardProps {
   // Filter bar integration
   assignees?: FilterAssignee[];
   filtersActive?: boolean;
+  deepLinkProjectId: string;
+  deepLinkTaskId: string;
+  onCloseDeepLink: () => void;
 }
 
 const columns: {
@@ -103,6 +107,9 @@ export default function KanbanBoard({
   editingLocksByProject = {},
   assignees = [],
   filtersActive = false,
+  deepLinkProjectId,
+  deepLinkTaskId,
+  onCloseDeepLink,
 }: KanbanBoardProps) {
   const [draggedTaskId, setDraggedTaskId] =
     useState<string | null>(null);
@@ -214,9 +221,81 @@ export default function KanbanBoard({
   const rollbackCache =
     useRef(new Map<string, TaskStatus>());
 
-  const selectedTask = tasks.find(
+  // A linked task may not be in any currently loaded cursor page.
+  const [linkedTask, setLinkedTask] = useState<Task | null>(null);
+  const [linkError, setLinkError] = useState<string | null>(null);
+  const [linkRetry, setLinkRetry] = useState(0);
+  const [linkLoading, setLinkLoading] = useState(false);
+
+  useEffect(() => {
+    setLinkedTask(null);
+    setLinkError(null);
+    setLinkLoading(false);
+    if (!deepLinkTaskId && !deepLinkProjectId) return;
+    if (!deepLinkTaskId || !deepLinkProjectId) {
+      setLinkError('This task link is incomplete.');
+      return;
+    }
+
+    const controller = new AbortController();
+    let disposed = false;
+    setLinkLoading(true);
+
+    async function loadLinkedTask() {
+      try {
+        const response = await apiFetch(
+          `/api/v1/tasks/${encodeURIComponent(deepLinkTaskId)}/editing-context`,
+          { signal: controller.signal }
+        );
+        if (response.status === 403 || response.status === 404) {
+          if (!disposed) setLinkError('This task is unavailable or you do not have access.');
+          return;
+        }
+        if (!response.ok) throw new Error('Could not open linked task');
+        const data = await response.json();
+
+        if (!isTask(data.task) ||
+            data.task.id !== deepLinkTaskId ||
+            data.task.project_id !== deepLinkProjectId) {
+          throw new Error('Invalid task link');
+        }
+
+        if (!disposed) {
+          setSelectedTaskId(null);
+          setLinkedTask(data.task);
+        }
+      } catch (error) {
+        if (!disposed && !controller.signal.aborted) {
+          setLinkError('Could not open this task. Please try again.');
+        }
+      } finally {
+        if (!disposed) setLinkLoading(false);
+      }
+    }
+
+    void loadLinkedTask();
+    return () => {
+      disposed = true;
+      controller.abort();
+    };
+  }, [deepLinkProjectId, deepLinkTaskId, linkRetry]);
+
+  const activeLinkedTask =
+    linkedTask?.id === deepLinkTaskId && linkedTask.project_id === deepLinkProjectId
+      ? linkedTask
+      : null;
+
+  const selectedTask = activeLinkedTask ?? tasks.find(
     (task) => task.id === selectedTaskId
   );
+
+  function closeSelectedTask() {
+    setSelectedTaskId(null);
+    if (activeLinkedTask) {
+      setLinkedTask(null);
+      onCloseDeepLink();
+    }
+  }
 
   // Close a selected task if it no longer matches
   // the active filters or has been deleted.
@@ -404,35 +483,21 @@ export default function KanbanBoard({
   function handleSubtaskUpdated(
     updatedSubtask: Subtask
   ) {
-    setTasks((previousTasks) =>
-      previousTasks.map((task) => {
-        if (
-          task.id !== updatedSubtask.task_id
-        ) {
-          return task;
-        }
+    function updateSubtask(task: Task): Task {
+      if (task.id !== updatedSubtask.task_id) return task;
+      const exists = task.subtasks.some((subtask) => subtask.id === updatedSubtask.id);
+      return {
+        ...task,
+        subtasks: exists
+          ? task.subtasks.map((subtask) =>
+              subtask.id === updatedSubtask.id ? updatedSubtask : subtask
+            )
+          : [...task.subtasks, updatedSubtask],
+      };
+    }
 
-        const exists = task.subtasks.some(
-          (subtask) =>
-            subtask.id === updatedSubtask.id
-        );
-
-        return {
-          ...task,
-
-          subtasks: exists
-            ? task.subtasks.map((subtask) =>
-                subtask.id === updatedSubtask.id
-                  ? updatedSubtask
-                  : subtask
-              )
-            : [
-                ...task.subtasks,
-                updatedSubtask,
-              ],
-        };
-      })
-    );
+    setTasks((previous) => previous.map(updateSubtask));
+    setLinkedTask((previous) => previous ? updateSubtask(previous) : null);
   }
 
   // Start dragging a task.
@@ -726,6 +791,21 @@ export default function KanbanBoard({
 
   return (
     <>
+      {/* Direct email link status */}
+      {(deepLinkTaskId || deepLinkProjectId) && (
+        <>
+          {linkLoading && <p role="status" className="mb-3 text-sm text-slate-400">Opening linked task...</p>}
+          {linkError && (
+            <div role="alert" className="mb-4 rounded-lg border border-red-900 bg-red-950/40 px-4 py-3 text-sm text-red-400">
+              {linkError}{' '}
+              <button type="button" className="underline" onClick={() => setLinkRetry((value) => value + 1)}>Retry</button>
+              {' · '}
+              <button type="button" className="underline" onClick={onCloseDeepLink}>Dismiss</button>
+            </div>
+          )}
+        </>
+      )}
+
       {/* Priority update error */}
       {priorityError && (
         <div
@@ -957,42 +1037,30 @@ export default function KanbanBoard({
             )
           }
 
-          onClose={() =>
-            setSelectedTaskId(null)
-          }
+          onClose={closeSelectedTask}
 
           onSubtaskUpdated={handleSubtaskUpdated}
 
           onTaskUpdated={(updatedTask) => {
-            setTasks((previous) =>
-              previous.map((item) => {
-                if (
-                  item.id !== updatedTask.id ||
-                  item.version > updatedTask.version
-                ) {
-                  return item;
-                }
+            function mergeTask(item: Task): Task {
+              if (item.id !== updatedTask.id ||
+                  item.project_id !== updatedTask.project_id ||
+                  item.version > updatedTask.version) return item;
 
-                return {
-                  ...item,
+              return {
+                ...item,
+                description: updatedTask.description,
+                assignee_id: updatedTask.assignee_id,
+                version: updatedTask.version,
+                updated_at: item.updated_at && updatedTask.updated_at &&
+                  Date.parse(item.updated_at) > Date.parse(updatedTask.updated_at)
+                    ? item.updated_at
+                    : updatedTask.updated_at ?? item.updated_at,
+              };
+            }
 
-                  description:
-                    updatedTask.description,
-
-                  version: updatedTask.version,
-
-                  updated_at:
-                    item.updated_at &&
-                    updatedTask.updated_at &&
-                    Date.parse(item.updated_at) >
-                      Date.parse(updatedTask.updated_at)
-                      ? item.updated_at
-                      : updatedTask.updated_at ??
-                        item.updated_at,
-                };
-              })
-            );
-
+            setTasks((previous) => previous.map(mergeTask));
+            setLinkedTask((previous) => previous ? mergeTask(previous) : null);
             onActivityChange?.();
           }}
         />

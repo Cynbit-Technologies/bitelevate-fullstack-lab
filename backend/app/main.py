@@ -3,6 +3,14 @@ from app.core import config
 import os
 import logging
 
+from fastapi import BackgroundTasks
+
+from app.core.worker import (
+    dispatch_task_assignment_email,
+)
+
+from app.services.email_service import env_bool
+
 from app.api.v1.endpoints.attachments import (
     router as attachments_router,
 )
@@ -373,6 +381,28 @@ def get_project_activity(
 
     return activity
 
+def enqueue_task_assignment_email(
+    task_id: str,
+    assignee_id: str,
+    assigner_id: str,
+) -> None:
+    """Publish an assignment notification to Celery."""
+
+    if not env_bool("EMAIL_ENABLED"):
+        return
+
+    try:
+        dispatch_task_assignment_email.delay(
+            task_id,
+            assignee_id,
+            assigner_id,
+        )
+
+    except Exception:
+        logger.exception(
+            "Failed to enqueue assignment email for task %s",
+            task_id,
+        )
 
 def validate_task_assignee(
     db: Session,
@@ -406,6 +436,7 @@ def validate_task_assignee(
 )
 def create_task(
     task_in: TaskCreate,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -453,6 +484,15 @@ def create_task(
         raise
 
     db.refresh(task)
+
+    # Notify only when the new task has an assignee.
+    if task.assignee_id is not None:
+        background_tasks.add_task(
+            enqueue_task_assignment_email,
+            task.id,
+            task.assignee_id,
+            current_user.id,
+        )
 
     return task
 
@@ -790,6 +830,7 @@ def task_version_conflict(task: Task) -> HTTPException:
 async def update_task(
     task_id: str,
     task_up: TaskUpdate,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -833,8 +874,10 @@ async def update_task(
 
         # Capture the original status for movement detection.
         previous_status = task.status
+        previous_assignee_id = task.assignee_id
 
         event = None
+        assignment_notification = None
 
         try:
             if task_up.title is not None:
@@ -892,7 +935,18 @@ async def update_task(
             # session is still active.
             response = TaskResponse.model_validate(task)
 
-            # Save the task and audit log atomically.
+            # Prepare notification only for a new assignment.
+            if (
+                task.assignee_id is not None
+                and task.assignee_id != previous_assignee_id
+            ):
+                assignment_notification = (
+                    task.id,
+                    task.assignee_id,
+                    current_user.id,
+                )
+
+            # Save task and audit log atomically.
             db.commit()
 
         except StaleDataError:
@@ -927,13 +981,22 @@ async def update_task(
             db.rollback()
             raise
 
-        return response, event
+        return response, event, assignment_notification
 
     # Execute synchronous SQLAlchemy operations in a
     # worker thread to avoid blocking the event loop.
-    response, event = await run_in_threadpool(
-        persist_task_update
+    response, event, assignment_notification = (
+        await run_in_threadpool(
+             persist_task_update
+       )
     )
+
+    # Schedule email publishing only after a successful commit.
+    if assignment_notification is not None:
+        background_tasks.add_task(
+            enqueue_task_assignment_email,
+            *assignment_notification,
+        )
 
     # Broadcast only after the database commit succeeds.
     if event is not None:
